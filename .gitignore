@@ -11,3 +11,6 @@ __pycache__/
 .venv/
 stats.json
 stats.bak
+ozinmen.log*
+version.txt
+update/

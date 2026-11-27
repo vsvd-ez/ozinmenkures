@@ -1,23 +1,46 @@
-"""Точка входа Ozinmen Kures: один exe, который сам просит токен, включает автозапуск и держит бота живым."""
+"""Точка входа Ozinmen Kures: один exe, который сам просит токен, включает автозапуск, держит бота живым и обновляется."""
 from __future__ import annotations
 
 import json
 import os
 import random
 import re
+import shutil
+import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
+from typing import Callable, Optional
 
 FROZEN = getattr(sys, "frozen", False)
 APP_DIR = Path(sys.executable).parent if FROZEN else Path(__file__).resolve().parent
-RES_DIR = Path(getattr(sys, "_MEIPASS", APP_DIR))  # внутри exe лежит модель позы
-CONFIG = APP_DIR / "config.json"
-LOG = APP_DIR / "fitbot.log"
-TOKEN_RE = re.compile(r"^\d{6,}:[\w-]{30,}$")
+RES_DIR = Path(getattr(sys, "_MEIPASS", APP_DIR))  # внутри exe лежат модель позы и номер версии
 APP_NAME = "Ozinmen Kures"
 RUN_VALUE = "OzinmenKures"  # имя записи автозапуска в реестре
 OLD_RUN_VALUES = ("FitBot",)  # от прежней версии программы
+TOKEN_RE = re.compile(r"^\d{6,}:[\w-]{30,}$")
+NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+
+# Данные (токен, статистика, журнал) лежат в системной папке пользователя, а не рядом с exe:
+# так при замене или переносе exe ничего не нужно вводить заново.
+DATA_DIR = APP_DIR
+if os.name == "nt" and os.environ.get("APPDATA"):
+    DATA_DIR = Path(os.environ["APPDATA"]) / "OzinmenKures"
+try:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+except OSError:
+    DATA_DIR = APP_DIR
+CONFIG = DATA_DIR / "config.json"
+LOG = DATA_DIR / "ozinmen.log"
+
+if DATA_DIR != APP_DIR:  # переносим данные из старого места (рядом с exe)
+    for _name in ("config.json", "stats.json"):
+        try:
+            if (APP_DIR / _name).exists() and not (DATA_DIR / _name).exists():
+                shutil.copy2(APP_DIR / _name, DATA_DIR / _name)
+        except OSError:
+            pass
 
 # Без консоли (окно exe скрыто) stdout/stderr отсутствуют, а библиотеки в них пишут.
 _log_stream = open(LOG, "a", encoding="utf-8", buffering=1)
@@ -34,10 +57,15 @@ if not FROZEN:
     handlers.append(logging.StreamHandler())
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", handlers=handlers)
 logging.getLogger("httpx").setLevel(logging.WARNING)
-log = logging.getLogger("fitbot")
+log = logging.getLogger("ozinmen")
 
 
-# ---------------------------------------------------------------- окна и вопросы
+def version() -> int:
+    import updater
+    return updater.current_version(RES_DIR)
+
+
+# ---------------------------------------------------------------- окна, буфер обмена, токен
 
 def _tk():
     import tkinter as tk
@@ -62,13 +90,52 @@ def yes_no(text: str) -> bool:
     return input(text + " [y/n] ").strip().lower().startswith("y")
 
 
-def ask_token() -> str | None:
+def read_clipboard() -> str:
+    """Текст из буфера обмена (пустая строка, если там не текст или не получилось прочитать)."""
+    try:
+        if os.name == "nt":
+            import ctypes
+            from ctypes import wintypes
+            u, k = ctypes.windll.user32, ctypes.windll.kernel32
+            u.OpenClipboard.argtypes, u.OpenClipboard.restype = [wintypes.HWND], wintypes.BOOL
+            u.GetClipboardData.argtypes, u.GetClipboardData.restype = [wintypes.UINT], wintypes.HANDLE
+            k.GlobalLock.argtypes, k.GlobalLock.restype = [wintypes.HGLOBAL], ctypes.c_void_p
+            k.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
+            if not u.OpenClipboard(None):
+                return ""
+            try:
+                h = u.GetClipboardData(13)  # CF_UNICODETEXT
+                if not h:
+                    return ""
+                p = k.GlobalLock(h)
+                try:
+                    return ctypes.wstring_at(p) if p else ""
+                finally:
+                    k.GlobalUnlock(h)
+            finally:
+                u.CloseClipboard()
+        root = _tk()
+        try:
+            return root.clipboard_get()
+        finally:
+            root.destroy()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def clipboard_token() -> Optional[str]:
+    t = read_clipboard().strip()
+    return t if TOKEN_RE.match(t) else None
+
+
+def ask_token(initial: str = "") -> Optional[str]:
     try:
         from tkinter import messagebox, simpledialog
         root = _tk()
         while True:
             t = simpledialog.askstring(
-                APP_NAME, "Вставьте токен бота от @BotFather\n(выглядит как 123456789:AAH...):", parent=root)
+                APP_NAME, "Вставьте токен бота от @BotFather\n(выглядит как 123456789:AAH...):",
+                parent=root, initialvalue=initial)
             if t is None:
                 root.destroy()
                 return None
@@ -82,7 +149,15 @@ def ask_token() -> str | None:
         return t if TOKEN_RE.match(t) else None
 
 
-# ---------------------------------------------------------------- конфиг, автозапуск
+def obtain_token() -> Optional[str]:
+    """Сначала смотрим в буфер обмена: если там токен, достаточно одного нажатия «Да»."""
+    clip = clipboard_token()
+    if clip and yes_no("В буфере обмена найден токен бота.\nИспользовать его?"):
+        return clip
+    return ask_token(initial=clip or "")
+
+
+# ---------------------------------------------------------------- конфиг, автозапуск, перезапуск
 
 def load_config() -> dict:
     try:
@@ -116,22 +191,99 @@ def set_autostart(enable: bool) -> None:
                 pass
 
 
-def already_running() -> bool:
-    """Не даём запустить вторую копию на том же компьютере."""
+_mutex = None
+
+
+def already_running(wait: float = 0.0) -> bool:
+    """Не даём запустить вторую копию на том же компьютере. wait: сколько ждать, пока закроется предыдущая."""
+    global _mutex
     if os.name != "nt":
         return False
     import ctypes
-    ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\OzinmenKuresSingleInstance")
-    return ctypes.windll.kernel32.GetLastError() == 183  # ERROR_ALREADY_EXISTS
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateMutexW.restype = ctypes.c_void_p
+    k.CloseHandle.argtypes = [ctypes.c_void_p]
+    deadline = time.time() + wait
+    while True:
+        h = k.CreateMutexW(None, False, "Local\\OzinmenKuresSingleInstance")
+        if ctypes.get_last_error() != 183:  # 183 = ERROR_ALREADY_EXISTS
+            _mutex = h
+            return False
+        k.CloseHandle(h)
+        if time.time() >= deadline:
+            return True
+        time.sleep(0.5)
 
 
-# ---------------------------------------------------------------- самопроверка (для сборки)
+def restart_app() -> None:
+    cmd = [sys.executable, "--restarted"] if FROZEN else [sys.executable, str(Path(__file__).resolve()), "--restarted"]
+    subprocess.Popen(cmd, creationflags=(NO_WINDOW | 0x200) if os.name == "nt" else 0, close_fds=True)
+    os._exit(0)
+
+
+# ---------------------------------------------------------------- обновление
+
+def update_check() -> tuple:
+    """Проверяет и скачивает обновление. Возвращает (текст для пользователя, функция применения или None)."""
+    import urllib.error
+    import updater
+    if not FROZEN:
+        return "Обновление работает только в собранной программе (exe).", None
+    cur = version()
+    try:
+        rel = updater.check(cur)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return ("Не могу проверить обновления: релиз не найден или репозиторий приватный. "
+                    "Сделайте репозиторий на GitHub публичным."), None
+        return f"Не удалось проверить обновления: ошибка GitHub {e.code}.", None
+    except Exception as e:  # noqa: BLE001
+        return f"Не удалось проверить обновления: {e}", None
+    if rel is None:
+        return f"Установлена последняя версия (сборка {cur}).", None
+    try:
+        new = updater.prepare(DATA_DIR / "update", rel)
+    except Exception as e:  # noqa: BLE001
+        log.exception("Обновление не установлено")
+        return f"Нашёл версию {rel.build}, но обновить не получилось: {e}", None
+
+    def apply() -> None:
+        log.info("Применяю обновление %s -> %s", cur, rel.build)
+        updater.apply_swap(new, Path(sys.executable))
+        os._exit(0)
+
+    return f"Найдена новая версия: сборка {rel.build} (у вас {cur}). Обновляю.", apply
+
+
+def _idle() -> bool:
+    import bot
+    return time.time() - bot.LAST_ACTIVITY > 120 and not bot.busy.locked()
+
+
+def updater_loop() -> None:
+    """Раз в несколько часов проверяет обновления и ставит их, когда бот не занят."""
+    time.sleep(120)
+    while True:
+        try:
+            msg, apply = update_check()
+            log.info("Обновление: %s", msg)
+            if apply:
+                waited = 0
+                while waited < 1800 and not _idle():  # не обрываем обработку видео
+                    time.sleep(30)
+                    waited += 30
+                apply()
+        except Exception:  # noqa: BLE001
+            log.exception("Ошибка автообновления")
+        time.sleep(6 * 3600)
+
+
+# ---------------------------------------------------------------- самопроверка (для сборки и обновления)
 
 def selftest() -> int:
     """Проверяет, что внутри exe есть всё нужное: модель, MediaPipe, OpenCV, ffmpeg, Telegram."""
     out = APP_DIR / "selftest.txt"
     try:
-        import subprocess
         import cv2
         import imageio_ffmpeg
         import numpy as np
@@ -140,6 +292,8 @@ def selftest() -> int:
 
         model = RES_DIR / "models" / "pose_landmarker_full.task"
         assert model.exists() and model.stat().st_size > 1_000_000, f"нет модели {model}"
+        if FROZEN:
+            assert version() > 0, "в exe нет номера версии"
         tmp = APP_DIR / "work"
         tmp.mkdir(exist_ok=True)
         src, dst = tmp / "selftest_in.mp4", tmp / "selftest_out.mp4"
@@ -152,7 +306,7 @@ def selftest() -> int:
         render(src, data, res, dst)  # запись видео + ffmpeg
         assert dst.exists() and dst.stat().st_size > 1000, "не получился выходной ролик"
         subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-version"], check=True, capture_output=True)
-        import bot, report, sync  # noqa: F401  (проверяем, что все модули попали в exe)
+        import bot, report, sync, updater  # noqa: F401  (проверяем, что все модули попали в exe)
         from stats import Stats, decode, encode
         st = Stats(None, "selftest")
         st.add_reps("2026-01-01", 1, "squat", 3, 3)
@@ -162,7 +316,7 @@ def selftest() -> int:
         assert icon is not None
         out.write_text("OK", encoding="utf-8")
         return 0
-    except Exception as e:  # noqa: BLE001
+    except Exception:  # noqa: BLE001
         import traceback
         out.write_text("FAIL\n" + traceback.format_exc(), encoding="utf-8")
         return 1
@@ -184,35 +338,57 @@ def make_icon_image():
 
 def run_with_tray(cfg: dict) -> None:
     """Бот работает в фоновом потоке, а в главном потоке живёт значок возле часов."""
-    import threading
     import pystray
 
-    def open_log(icon, item):
+    def bg(fn: Callable) -> Callable:
+        """Меню не должно зависать, пока открыто окно или идёт скачивание."""
+        return lambda icon, item: threading.Thread(target=fn, daemon=True).start()
+
+    def open_log() -> None:
         if os.name == "nt":
             os.startfile(LOG)  # noqa: S606
 
-    def toggle_autostart(icon, item):
+    def toggle_autostart() -> None:
         cfg["autostart"] = not cfg.get("autostart", False)
         save_config(cfg)
         set_autostart(cfg["autostart"])
 
-    def quit_app(icon, item):
-        icon.stop()
+    def check_updates() -> None:
+        msg, apply = update_check()
+        info(msg)
+        if apply:
+            apply()
 
+    def paste_token() -> None:
+        tok = clipboard_token()
+        if not tok:
+            info("В буфере обмена нет токена бота.\nСкопируйте его из @BotFather (длинная строка вида "
+                 "123456789:AAH...) и выберите этот пункт ещё раз.")
+            return
+        if yes_no("Заменить токен бота на тот, что в буфере обмена?\nПрограмма перезапустится."):
+            cfg["token"] = tok
+            save_config(cfg)
+            restart_app()
+
+    v = version()
     menu = pystray.Menu(
         pystray.MenuItem("Ozinmen Kures: бот работает", None, enabled=False),
-        pystray.MenuItem("Запускать вместе с Windows", toggle_autostart,
-                         checked=lambda item: bool(cfg.get("autostart"))),
-        pystray.MenuItem("Открыть журнал", open_log),
-        pystray.MenuItem("Выход (остановить бота)", quit_app),
+        pystray.MenuItem(f"Версия: сборка {v}" if v else "Версия: из исходников", None, enabled=False),
+        pystray.MenuItem("Запускать вместе с Windows", bg(toggle_autostart), checked=lambda item: bool(cfg.get("autostart"))),
+        pystray.MenuItem("Проверить обновления", bg(check_updates)),
+        pystray.MenuItem("Вставить токен из буфера обмена", bg(paste_token)),
+        pystray.MenuItem("Открыть журнал", bg(open_log)),
+        pystray.MenuItem("Выход (остановить бота)", lambda icon, item: icon.stop()),
     )
     icon = pystray.Icon(RUN_VALUE, make_icon_image(), "Ozinmen Kures: бот работает", menu)
 
-    def worker():
+    def worker() -> None:
         run_forever(cfg, in_thread=True)
         os._exit(0)  # бот завершился сам (например, неверный токен): убираем и значок
 
     threading.Thread(target=worker, daemon=True, name="bot").start()
+    if FROZEN and cfg.get("auto_update", True):
+        threading.Thread(target=updater_loop, daemon=True, name="updater").start()
     icon.run()
     os._exit(0)
 
@@ -225,20 +401,20 @@ def run_forever(cfg: dict, in_thread: bool = False) -> None:
     from telegram.error import InvalidToken
 
     import bot
-
     from stats import Stats
 
+    bot.UPDATE_HOOK = update_check
     models = RES_DIR / "models" if FROZEN else APP_DIR / "models"
     token = os.getenv("BOT_TOKEN") or cfg["token"]
-    stats = Stats(APP_DIR / "stats.json", cfg["instance_id"], float(cfg.get("utc_offset", 5)))
+    stats = Stats(DATA_DIR / "stats.json", cfg["instance_id"], float(cfg.get("utc_offset", 5)))
     delay = 5
     while True:
         started = time.time()
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         try:
-            app = bot.build_app(token, APP_DIR / "work", models, stats, cfg)
-            log.info("Бот запущен")
+            app = bot.build_app(token, DATA_DIR / "work", models, stats, cfg)
+            log.info("Бот запущен, сборка %s", version())
             app.run_polling(bootstrap_retries=-1, close_loop=False, allowed_updates=Update.ALL_TYPES,
                             **({"stop_signals": None} if in_thread else {}))
             return
@@ -246,7 +422,7 @@ def run_forever(cfg: dict, in_thread: bool = False) -> None:
             log.error("Неверный токен")
             cfg.pop("token", None)
             save_config(cfg)
-            info("Telegram не принял токен. Запустите Ozinmen Kures ещё раз и введите правильный токен.")
+            info("Telegram не принял токен.\nСкопируйте правильный токен из @BotFather и запустите Ozinmen Kures ещё раз.")
             return
         except Exception:  # noqa: BLE001
             log.exception("Бот упал, перезапускаю")
@@ -266,9 +442,10 @@ def main() -> int:
     if "--reset" in sys.argv:
         CONFIG.unlink(missing_ok=True)
 
-    if already_running():
+    if already_running(wait=20 if "--restarted" in sys.argv else 0):
         info("Ozinmen Kures уже работает в фоне (значок возле часов).\nЧтобы остановить, выберите «Выход» в меню значка.")
         return 0
+    shutil.rmtree(DATA_DIR / "update", ignore_errors=True)  # остатки прошлого обновления
 
     cfg = load_config()
     if not cfg.get("instance_id"):
@@ -276,11 +453,11 @@ def main() -> int:
         cfg["instance_id"] = uuid.uuid4().hex[:8]  # отличает этот компьютер от других в общей статистике
         save_config(cfg)
     if not (os.getenv("BOT_TOKEN") or cfg.get("token")):
-        token = ask_token()
+        token = obtain_token()
         if not token:
             return 1
         cfg["token"] = token
-        if os.name == "nt" and FROZEN:
+        if os.name == "nt" and FROZEN and "autostart" not in cfg:
             cfg["autostart"] = yes_no("Запускать бота автоматически при входе в Windows?\n"
                                       "(рекомендуется, чтобы он работал всегда)")
         save_config(cfg)

@@ -138,6 +138,22 @@ async def video_flow():
         assert m2.reply_video.called
 
 
+async def update_flow():
+    """/update: владелец обновляет, чужой получает отказ, «последняя версия» ничего не перезапускает."""
+    st = setup()
+    applied = []
+    bot.UPDATE_HOOK = lambda: ("Найдена новая версия: сборка 9.", lambda: applied.append(1))
+    m = fake_msg(); u, c = fake_update(m); await bot.cmd_update(u, c)
+    texts = [x[0][0] for x in m.reply_text.call_args_list]
+    assert applied == [1] and any("Перезапускаюсь" in x for x in texts), texts
+    bot.UPDATE_HOOK = lambda: ("Установлена последняя версия (сборка 9).", None)
+    m = fake_msg(); u, c = fake_update(m); await bot.cmd_update(u, c)
+    assert applied == [1] and "последняя версия" in m.reply_text.call_args[0][0]
+    st.claim_owner(5)
+    m = fake_msg(uid=1); u, c = fake_update(m); await bot.cmd_update(u, c)
+    assert "только владелец" in m.reply_text.call_args[0][0] and applied == [1]
+
+
 async def post_init_scenario():
     """Запуск фоновых задач бота (синхронизация, рассылка) на поддельном Bot."""
     from unittest.mock import PropertyMock, patch
@@ -159,4 +175,4 @@ async def post_init_scenario():
 
 
 if __name__ == "__main__":
-    test_format(); test_hints(); test_approx(); asyncio.run(scenario()); asyncio.run(video_flow()); asyncio.run(post_init_scenario()); print("BOT OK")
+    test_format(); test_hints(); test_approx(); asyncio.run(scenario()); asyncio.run(video_flow()); asyncio.run(update_flow()); asyncio.run(post_init_scenario()); print("BOT OK")

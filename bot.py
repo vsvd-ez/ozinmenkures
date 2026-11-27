@@ -32,6 +32,8 @@ ALLOWED: set[int] = set()
 MODEL_VARIANT = "full"
 STATS: Stats
 SYNCER: Syncer
+LAST_ACTIVITY: float = time.time()  # когда в последний раз что-то приходило (автообновление ждёт тишины)
+UPDATE_HOOK = None  # задаётся из main: проверка и скачивание обновления
 busy: asyncio.Semaphore = asyncio.Semaphore(1)
 
 HELP = (
@@ -133,6 +135,8 @@ def format_results(results: list) -> str:
 
 async def register(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Запоминаем имя пользователя и чат (куда потом слать ежедневные итоги)."""
+    global LAST_ACTIVITY
+    LAST_ACTIVITY = time.time()
     if not allowed(update):
         return
     u, c = update.effective_user, update.effective_chat
@@ -213,6 +217,27 @@ async def cmd_storage(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
     await msg.reply_text("✅ Готово. Эта группа теперь хранит общую статистику. Остальные компьютеры найдут её сами "
                          "в течение пары минут. Группу можно заглушить и не удалять закреплённый файл.")
+
+
+async def cmd_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Обновить программу на том компьютере, который получил команду (остальные обновятся сами по расписанию)."""
+    if not allowed(update):
+        return
+    owner = STATS.owner()
+    if owner is not None and owner != update.effective_user.id:
+        await update.message.reply_text("Обновлять бота может только владелец.")
+        return
+    if UPDATE_HOOK is None:
+        await update.message.reply_text("Обновление недоступно.")
+        return
+    await update.message.reply_text("Проверяю обновления…")
+    status, apply = await asyncio.to_thread(UPDATE_HOOK)
+    if apply is None:
+        await update.message.reply_text(status)
+        return
+    await update.message.reply_text(status + "\nПерезапускаюсь, это займёт около минуты.")
+    await asyncio.sleep(1)
+    apply()
 
 
 async def cmd_sync(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -344,6 +369,8 @@ async def analyze_video(video_msg, forced: str | None) -> None:
         log.exception("Ошибка обработки видео")
         await video_msg.reply_text("Что-то пошло не так при обработке видео. Попробуйте ещё раз.")
     finally:
+        global LAST_ACTIVITY
+        LAST_ACTIVITY = time.time()
         _remove(path, out)
         try:
             await status.delete()
@@ -463,6 +490,7 @@ def build_app(token: str, work_dir: Path, models_dir: Path, stats: Stats, cfg: d
     app.add_handler(CommandHandler("unmute", cmd_unmute))
     app.add_handler(CommandHandler("storage", cmd_storage))
     app.add_handler(CommandHandler("sync", cmd_sync))
+    app.add_handler(CommandHandler("update", cmd_update))
     app.add_handler(CommandHandler("video", cmd_video))
     app.add_handler(CallbackQueryHandler(on_video_button, pattern=r"^vid$"))
     app.add_handler(MessageHandler(filters.VIDEO | filters.Document.VIDEO, on_video))

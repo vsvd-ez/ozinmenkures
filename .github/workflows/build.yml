@@ -38,11 +38,17 @@ jobs:
           python tests/test_pipeline.py
           python tests/test_stats.py
           python tests/test_bot.py
+          python tests/test_updater.py
+
+      - name: Write build number (the updater compares it with the latest release)
+        shell: pwsh
+        run: Set-Content -Path version.txt -Value $env:GITHUB_RUN_NUMBER -NoNewline
 
       - name: Build single exe
         run: >
           pyinstaller --onefile --noconsole --name OzinmenKures
           --add-data "models;models"
+          --add-data "version.txt;."
           --collect-all mediapipe
           --collect-all imageio_ffmpeg
           --collect-submodules pystray
@@ -69,4 +75,4 @@ jobs:
         run: |
           gh release delete latest --yes --cleanup-tag 2>$null
           $global:LASTEXITCODE = 0
-          gh release create latest dist\OzinmenKures.exe --title "Ozinmen Kures (latest build)" --notes "Скачайте OzinmenKures.exe и запустите. Подробности в README."
+          gh release create latest dist\OzinmenKures.exe --title "Ozinmen Kures (latest build)" --notes "build=$($env:GITHUB_RUN_NUMBER). Скачайте OzinmenKures.exe и запустите. Подробности в README."
