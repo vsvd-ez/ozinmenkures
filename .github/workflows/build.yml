@@ -1,0 +1,66 @@
+name: Build FitBot.exe
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Download pose model (it gets bundled into the exe)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force models | Out-Null
+          Invoke-WebRequest -Uri "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/latest/pose_landmarker_full.task" -OutFile "models/pose_landmarker_full.task"
+          (Get-Item models/pose_landmarker_full.task).Length
+
+      - name: Unit tests (synthetic skeleton)
+        run: python tests/test_pipeline.py
+
+      - name: Build single exe
+        run: >
+          pyinstaller --onefile --noconsole --name FitBot
+          --add-data "models;models"
+          --collect-all mediapipe
+          --collect-all imageio_ffmpeg
+          main.py
+
+      - name: Self-test the exe (model, MediaPipe, OpenCV, ffmpeg inside the bundle)
+        shell: pwsh
+        run: |
+          $p = Start-Process dist\FitBot.exe -ArgumentList "--selftest" -Wait -PassThru
+          if (Test-Path dist\selftest.txt) { Get-Content dist\selftest.txt }
+          if ($p.ExitCode -ne 0) { exit 1 }
+          (Get-Item dist\FitBot.exe).Length
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FitBot
+          path: dist/FitBot.exe
+
+      - name: Publish to Releases
+        if: github.ref == 'refs/heads/main'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete latest --yes --cleanup-tag 2>$null
+          $global:LASTEXITCODE = 0
+          gh release create latest dist\FitBot.exe --title "FitBot (latest build)" --notes "Скачайте FitBot.exe и запустите. Подробности в README."

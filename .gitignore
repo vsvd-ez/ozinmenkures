@@ -1,0 +1,11 @@
+config.json
+.env
+work/
+models/*.task
+build/
+dist/
+*.spec
+fitbot.log*
+selftest.txt
+__pycache__/
+.venv/

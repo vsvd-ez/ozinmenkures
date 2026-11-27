@@ -1,0 +1,386 @@
+"""Анализ видео упражнений: поза (MediaPipe) -> углы суставов -> счётчик повторов -> видео со скелетом."""
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import tempfile
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Optional
+
+import cv2
+import numpy as np
+
+MODEL_URL = (
+    "https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
+    "pose_landmarker_{variant}/float16/latest/pose_landmarker_{variant}.task"
+)
+
+# Индексы точек MediaPipe Pose (33 точки)
+LEFT = dict(shoulder=11, elbow=13, wrist=15, hip=23, knee=25, ankle=27)
+RIGHT = dict(shoulder=12, elbow=14, wrist=16, hip=24, knee=26, ankle=28)
+CONNECTIONS = [
+    (11, 12), (11, 13), (13, 15), (12, 14), (14, 16), (11, 23), (12, 24), (23, 24),
+    (23, 25), (25, 27), (24, 26), (26, 28), (27, 29), (29, 31), (27, 31),
+    (28, 30), (30, 32), (28, 32),
+]
+MIN_VIS = 0.5
+
+
+class VideoError(Exception):
+    """Ошибка, текст которой можно показать пользователю."""
+
+
+@dataclass
+class ExerciseConfig:
+    key: str
+    title: str
+    joints: tuple  # три сустава, между ними считается угол (середина - вершина угла)
+    down_thr: float  # угол ниже этого значения = вошли в нижнюю фазу
+    up_thr: float  # угол выше этого значения = вернулись наверх (повтор завершён)
+    full_thr: float  # минимум угла в повторе должен быть не выше этого (полная амплитуда)
+    check_body: bool = False  # проверять прямую линию плечо-таз-щиколотка
+    body_thr: float = 155.0
+
+
+EXERCISES = {
+    "squat": ExerciseConfig("squat", "Приседания", ("hip", "knee", "ankle"),
+                            down_thr=125, up_thr=158, full_thr=100),
+    "pushup": ExerciseConfig("pushup", "Отжимания", ("shoulder", "elbow", "wrist"),
+                             down_thr=115, up_thr=150, full_thr=95, check_body=True),
+}
+
+
+@dataclass
+class VideoData:
+    fps: float
+    width: int
+    height: int
+    stride: int
+    landmarks: np.ndarray  # (кадры, 33, 3): x_px, y_px, visibility; NaN если человека нет
+
+
+@dataclass
+class Rep:
+    number: int
+    frame: int
+    min_angle: float
+    full_depth: bool
+    body_ok: bool
+
+
+@dataclass
+class Result:
+    exercise: ExerciseConfig
+    side: str
+    reps: list = field(default_factory=list)
+    angle_min: Optional[float] = None
+    angle_max: Optional[float] = None
+    detected_ratio: float = 0.0
+
+    @property
+    def total(self) -> int:
+        return len(self.reps)
+
+    @property
+    def partial(self) -> list:
+        return [r for r in self.reps if not r.full_depth]
+
+    @property
+    def body_bad(self) -> list:
+        return [r for r in self.reps if not r.body_ok]
+
+
+# ---------------------------------------------------------------- модель
+
+def ensure_model(models_dir: Path, variant: str = "full") -> Path:
+    """Скачивает модель позы при первом запуске (около 9 МБ для full)."""
+    models_dir.mkdir(parents=True, exist_ok=True)
+    path = models_dir / f"pose_landmarker_{variant}.task"
+    if path.exists() and path.stat().st_size > 1_000_000:
+        return path
+    url = MODEL_URL.format(variant=variant)
+    tmp = path.with_suffix(".part")
+    try:
+        urllib.request.urlretrieve(url, tmp)
+    except Exception as e:  # noqa: BLE001
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"Не удалось скачать модель позы: {e}\n"
+            f"Скачайте файл вручную по ссылке\n{url}\nи положите в {path}"
+        ) from e
+    tmp.replace(path)
+    return path
+
+
+# ---------------------------------------------------------------- детекция
+
+def _resize(frame: np.ndarray, max_side: int) -> np.ndarray:
+    h, w = frame.shape[:2]
+    scale = max_side / max(h, w)
+    if scale >= 1:
+        return frame
+    return cv2.resize(frame, (int(w * scale) // 2 * 2, int(h * scale) // 2 * 2), interpolation=cv2.INTER_AREA)
+
+
+def _open(video_path: Path, max_seconds: int):
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        raise VideoError("Не удалось открыть видео. Попробуйте отправить другой файл (mp4/mov).")
+    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    if fps <= 1 or fps > 240:
+        fps = 30.0
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    if total and total / fps > max_seconds:
+        cap.release()
+        raise VideoError(f"Видео длиннее {max_seconds} секунд. Отправьте один подход покороче.")
+    return cap, fps
+
+
+def detect_landmarks(video_path: Path, model_path: Path, max_side: int = 720, max_seconds: int = 120,
+                     progress: Optional[Callable[[float], None]] = None) -> VideoData:
+    import mediapipe as mp
+    from mediapipe.tasks import python as mp_python
+    from mediapipe.tasks.python import vision
+
+    cap, src_fps = _open(video_path, max_seconds)
+    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    stride = max(1, round(src_fps / 30))
+    out_fps = src_fps / stride
+
+    options = vision.PoseLandmarkerOptions(
+        base_options=mp_python.BaseOptions(model_asset_buffer=Path(model_path).read_bytes()),
+        running_mode=vision.RunningMode.VIDEO,
+        num_poses=1,
+        min_pose_detection_confidence=0.5,
+        min_pose_presence_confidence=0.5,
+        min_tracking_confidence=0.5,
+    )
+    rows, w, h = [], 0, 0
+    idx = 0
+    with vision.PoseLandmarker.create_from_options(options) as landmarker:
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            if idx % stride == 0:
+                frame = _resize(frame, max_side)
+                h, w = frame.shape[:2]
+                rgb = np.ascontiguousarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+                image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+                res = landmarker.detect_for_video(image, int(len(rows) * 1000 / out_fps))
+                row = np.full((33, 3), np.nan, dtype=np.float32)
+                if res.pose_landmarks:
+                    for j, p in enumerate(res.pose_landmarks[0]):
+                        row[j] = (p.x * w, p.y * h, p.visibility if p.visibility is not None else 0.0)
+                rows.append(row)
+                if progress and total:
+                    progress(min(1.0, idx / total))
+            idx += 1
+    cap.release()
+    if not rows:
+        raise VideoError("В видео не нашлось кадров.")
+    return VideoData(out_fps, w, h, stride, np.stack(rows))
+
+
+# ---------------------------------------------------------------- углы
+
+def pick_side(data: VideoData) -> str:
+    """Выбираем сторону тела, которую камера видит лучше."""
+    def score(side):
+        return float(np.nansum(data.landmarks[:, list(side.values()), 2]))
+    return "left" if score(LEFT) >= score(RIGHT) else "right"
+
+
+def _angle_series(lm: np.ndarray, a: int, b: int, c: int) -> np.ndarray:
+    A, B, C = lm[:, a, :2], lm[:, b, :2], lm[:, c, :2]
+    ba, bc = A - B, C - B
+    cos = (ba * bc).sum(1) / (np.linalg.norm(ba, axis=1) * np.linalg.norm(bc, axis=1) + 1e-9)
+    ang = np.degrees(np.arccos(np.clip(cos, -1, 1)))
+    vis = np.minimum.reduce([lm[:, a, 2], lm[:, b, 2], lm[:, c, 2]])
+    ang[~(vis >= MIN_VIS)] = np.nan  # заодно отсекает NaN
+    return ang
+
+
+def smooth(x: np.ndarray, max_gap: int = 10, win: int = 5) -> np.ndarray:
+    """Заполняет короткие пропуски и сглаживает скользящим средним."""
+    x = x.astype(float).copy()
+    nan = np.isnan(x)
+    if nan.all() or (~nan).sum() < 2:
+        return x
+    idx = np.arange(len(x))
+    filled = np.interp(idx, idx[~nan], x[~nan])
+    # длинные пропуски оставляем пустыми
+    i = 0
+    while i < len(x):
+        if nan[i]:
+            j = i
+            while j < len(x) and nan[j]:
+                j += 1
+            if j - i > max_gap or i == 0 or j == len(x):
+                filled[i:j] = np.nan
+            i = j
+        else:
+            i += 1
+    valid = ~np.isnan(filled)
+    k = np.ones(win)
+    num = np.convolve(np.where(valid, filled, 0.0), k, mode="same")
+    den = np.convolve(valid.astype(float), k, mode="same")
+    out = np.full_like(filled, np.nan)
+    ok = valid & (den > 0)
+    out[ok] = num[ok] / den[ok]
+    return out
+
+
+# ---------------------------------------------------------------- счётчик
+
+class RepCounter:
+    """Конечный автомат: вверх -> вниз -> вверх = один повтор (с гистерезисом по двум порогам)."""
+
+    def __init__(self, cfg: ExerciseConfig, min_down_frames: int = 3):
+        self.cfg = cfg
+        self.min_down_frames = min_down_frames
+        self.state: Optional[str] = None  # None пока не увидели исходное положение «вверху»
+        self.reps: list[Rep] = []
+        self._min = 180.0
+        self._body_min = 180.0
+        self._down_frames = 0
+
+    def update(self, frame: int, angle: float, body: Optional[float] = None) -> Optional[Rep]:
+        if np.isnan(angle):
+            return None
+        c = self.cfg
+        if self.state is None:
+            if angle >= c.up_thr:
+                self.state = "up"
+            return None
+        if self.state == "up":
+            if angle < c.down_thr:
+                self.state = "down"
+                self._min = angle
+                self._body_min = body if body is not None and not np.isnan(body) else 180.0
+                self._down_frames = 1
+            return None
+        # state == "down"
+        self._down_frames += 1
+        self._min = min(self._min, angle)
+        if body is not None and not np.isnan(body):
+            self._body_min = min(self._body_min, body)
+        if angle >= c.up_thr:
+            self.state = "up"
+            if self._down_frames < self.min_down_frames:
+                return None  # слишком короткий «провал» — шум
+            rep = Rep(
+                number=len(self.reps) + 1,
+                frame=frame,
+                min_angle=float(self._min),
+                full_depth=self._min <= c.full_thr,
+                body_ok=(not c.check_body) or self._body_min >= c.body_thr,
+            )
+            self.reps.append(rep)
+            return rep
+        return None
+
+
+def analyze(data: VideoData, cfg: ExerciseConfig) -> Result:
+    side = pick_side(data)
+    j = LEFT if side == "left" else RIGHT
+    a, b, c = (j[n] for n in cfg.joints)
+    angles = smooth(_angle_series(data.landmarks, a, b, c))
+    body = None
+    if cfg.check_body:
+        body = smooth(_angle_series(data.landmarks, j["shoulder"], j["hip"], j["ankle"]))
+
+    counter = RepCounter(cfg)
+    for i, ang in enumerate(angles):
+        counter.update(i, ang, None if body is None else body[i])
+
+    valid = ~np.isnan(angles)
+    res = Result(cfg, side, counter.reps, detected_ratio=float(valid.mean()))
+    if valid.any():
+        res.angle_min, res.angle_max = float(np.nanmin(angles)), float(np.nanmax(angles))
+    return res
+
+
+# ---------------------------------------------------------------- видео со скелетом
+
+def _put(img, text, org, scale=0.9, color=(255, 255, 255), thick=2):
+    cv2.putText(img, text, org, cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0), thick + 3, cv2.LINE_AA)
+    cv2.putText(img, text, org, cv2.FONT_HERSHEY_SIMPLEX, scale, color, thick, cv2.LINE_AA)
+
+
+def _encode_h264(src: Path, dst: Path) -> None:
+    """Telegram нормально проигрывает только H.264; перекодируем через ffmpeg из imageio-ffmpeg."""
+    try:
+        import imageio_ffmpeg
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        subprocess.run(
+            [exe, "-y", "-i", str(src), "-vcodec", "libx264", "-pix_fmt", "yuv420p",
+             "-preset", "veryfast", "-crf", "27", "-movflags", "+faststart", "-an", str(dst)],
+            check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=0x08000000 if os.name == "nt" else 0,  # без мигающего окна консоли
+        )
+    except Exception:  # noqa: BLE001
+        shutil.copyfile(src, dst)
+
+
+def render(video_path: Path, data: VideoData, result: Result, out_path: Path, max_side: int = 720) -> None:
+    cfg = result.exercise
+    j = LEFT if result.side == "left" else RIGHT
+    work = {j[n] for n in cfg.joints}
+    cap, _ = _open(video_path, 10 ** 6)
+    tmp_dir = Path(tempfile.mkdtemp(prefix="fitbot_"))
+    raw = tmp_dir / "raw.mp4"
+    writer = cv2.VideoWriter(str(raw), cv2.VideoWriter_fourcc(*"mp4v"), data.fps, (data.width, data.height))
+    flash = int(data.fps * 0.8)
+    idx = k = 0
+    try:
+        while k < len(data.landmarks):
+            ok, frame = cap.read()
+            if not ok:
+                break
+            if idx % data.stride == 0:
+                frame = cv2.resize(_resize(frame, max_side), (data.width, data.height))
+                lm = data.landmarks[k]
+                for p, q in CONNECTIONS:
+                    if lm[p, 2] >= MIN_VIS and lm[q, 2] >= MIN_VIS:
+                        cv2.line(frame, (int(lm[p, 0]), int(lm[p, 1])), (int(lm[q, 0]), int(lm[q, 1])),
+                                 (255, 200, 0), 3, cv2.LINE_AA)
+                for n in range(33):
+                    if lm[n, 2] >= MIN_VIS:
+                        cv2.circle(frame, (int(lm[n, 0]), int(lm[n, 1])), 7 if n in work else 4,
+                                   (0, 255, 255) if n in work else (255, 255, 255), -1, cv2.LINE_AA)
+                done = [r for r in result.reps if r.frame <= k]
+                _put(frame, f"Reps: {len(done)}", (16, 44), 1.2, (80, 255, 80), 3)
+                if done and k - done[-1].frame < flash:
+                    last = done[-1]
+                    if not last.full_depth:
+                        _put(frame, "Partial range", (16, 90), 0.9, (60, 60, 255))
+                    elif not last.body_ok:
+                        _put(frame, "Keep body straight", (16, 90), 0.9, (60, 60, 255))
+                    else:
+                        _put(frame, "Good", (16, 90), 0.9, (80, 255, 80))
+                writer.write(frame)
+                k += 1
+            idx += 1
+        writer.release()
+        _encode_h264(raw, out_path)
+    finally:
+        cap.release()
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+# ---------------------------------------------------------------- всё вместе
+
+def process_video(video_path: Path, exercise_key: str, out_path: Path, model_path: Path,
+                  progress: Optional[Callable[[float], None]] = None) -> Result:
+    cfg = EXERCISES[exercise_key]
+    data = detect_landmarks(video_path, model_path, progress=progress)
+    ratio = float(np.mean(~np.isnan(data.landmarks[:, 0, 0])))
+    if ratio < 0.1:
+        raise VideoError("Не удалось найти человека в кадре. Нужно, чтобы тело было видно целиком.")
+    result = analyze(data, cfg)
+    render(video_path, data, result, out_path)
+    return result

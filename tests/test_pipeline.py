@@ -1,0 +1,123 @@
+"""Проверка без камеры и без модели позы: синтетический «человечек» + настоящие счётчик, углы и рендер."""
+import sys, tempfile
+from pathlib import Path
+import cv2, numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from analyzer import EXERCISES, VideoData, analyze, render, RepCounter
+from bot import format_result
+
+FPS, W, H = 30, 640, 480
+rng = np.random.default_rng(1)
+
+
+def rot(v, deg):
+    t = np.radians(deg)
+    return np.array([v[0] * np.cos(t) - v[1] * np.sin(t), v[0] * np.sin(t) + v[1] * np.cos(t)])
+
+
+def joint_chain(a, b_len, c_len, theta, direction):
+    """Вершина b на расстоянии b_len от a; c так, чтобы угол при b был theta."""
+    b = a + direction * b_len
+    v = (a - b) / np.linalg.norm(a - b)
+    c = b + rot(v, theta) * c_len
+    return b, c
+
+
+def make_curve(mins, hold=6, move=18, top=172):
+    """Угол: наверху -> минимум каждого повтора -> наверху."""
+    seq = [top] * 15
+    for m in mins:
+        seq += list(np.linspace(top, m, move)) + [m] * hold + list(np.linspace(m, top, move)) + [top] * 8
+    return np.array(seq) + rng.normal(0, 0.7, len(seq))
+
+
+def squat_data(angles):
+    n = len(angles)
+    lm = np.full((n, 33, 3), np.nan, dtype=np.float32)
+    for i, th in enumerate(angles):
+        ankle = np.array([300.0, 420.0])
+        knee, hip = joint_chain(ankle, 100, 100, th, np.array([0.3, -1.0]) / np.linalg.norm([0.3, -1.0]))
+        sh = hip + np.array([-10.0, -110.0])
+        for idx, p in ((27, ankle), (25, knee), (23, hip), (11, sh)):
+            lm[i, idx] = (*p, 0.95)
+    return VideoData(FPS, W, H, 1, lm)
+
+
+def pushup_data(elbow_angles, body_angles):
+    n = len(elbow_angles)
+    lm = np.full((n, 33, 3), np.nan, dtype=np.float32)
+    for i, (el, bd) in enumerate(zip(elbow_angles, body_angles)):
+        wrist = np.array([450.0, 400.0])
+        elbow, sh = joint_chain(wrist, 80, 80, el, np.array([-0.2, -1.0]) / np.linalg.norm([-0.2, -1.0]))
+        # линия тела: плечо -> таз -> щиколотка, угол при тазе = bd
+        hip, ank = joint_chain(sh, 120, 120, bd, np.array([-1.0, 0.1]) / np.linalg.norm([-1.0, 0.1]))
+        for idx, p in ((15, wrist), (13, elbow), (11, sh), (23, hip), (27, ank)):
+            lm[i, idx] = (*p, 0.95)
+    return VideoData(FPS, W, H, 1, lm)
+
+
+def test_squat_counts():
+    data = squat_data(make_curve([85, 90, 112, 80, 95, 118]))  # 6 повторов, 2 недоприседа (112, 118)
+    r = analyze(data, EXERCISES["squat"])
+    print("squat:", r.total, "partial:", [x.number for x in r.partial], "angles", round(r.angle_min), round(r.angle_max))
+    assert r.total == 6, r.total
+    assert [x.number for x in r.partial] == [3, 6]
+    print(format_result(r))
+    return data, r
+
+
+def test_pushup_counts():
+    elbow = make_curve([70, 75, 88, 72, 80], top=165)
+    body = np.full(len(elbow), 176.0)
+    # повтор №3: таз провисает
+    body[(elbow < 130) & (np.arange(len(elbow)) > 0)] = 176
+    third = np.where(elbow < 100)[0]
+    seg = third[(third > len(elbow) * 0.4) & (third < len(elbow) * 0.6)]
+    body[seg[0] - 4: seg[-1] + 4] = 140
+    data = pushup_data(elbow, body)
+    r = analyze(data, EXERCISES["pushup"])
+    print("pushup:", r.total, "partial:", [x.number for x in r.partial], "body_bad:", [x.number for x in r.body_bad])
+    assert r.total == 5, r.total
+    assert len(r.body_bad) >= 1
+    print(format_result(r))
+
+
+def test_noise_and_gaps():
+    angles = make_curve([85] * 4)
+    data = squat_data(angles)
+    data.landmarks[50:55] = np.nan  # короткий пропуск детекции
+    r = analyze(data, EXERCISES["squat"])
+    assert r.total == 4, r.total
+
+
+def test_no_motion():
+    r = analyze(squat_data(np.full(120, 170.0)), EXERCISES["squat"])
+    assert r.total == 0
+    print(format_result(r))
+
+
+def test_render(data, r):
+    d = Path(tempfile.mkdtemp())
+    src, out = d / "in.mp4", d / "out.mp4"
+    w = cv2.VideoWriter(str(src), cv2.VideoWriter_fourcc(*"mp4v"), FPS, (W, H))
+    for _ in range(len(data.landmarks)):
+        w.write(np.full((H, W, 3), 40, np.uint8))
+    w.release()
+    render(src, data, r, out)
+    cap = cv2.VideoCapture(str(out))
+    n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    fourcc = int(cap.get(cv2.CAP_PROP_FOURCC)).to_bytes(4, "little").decode(errors="replace")
+    ok, frame = cap.read()
+    print("render: frames", n, "codec", fourcc, "size", out.stat().st_size)
+    assert ok and abs(n - len(data.landmarks)) <= 2
+    cv2.imwrite("/tmp/frame_last.png", (cap.set(cv2.CAP_PROP_POS_FRAMES, n - 40), cap.read()[1])[1])
+
+
+if __name__ == "__main__":
+    d, r = test_squat_counts()
+    test_pushup_counts()
+    test_noise_and_gaps()
+    test_no_motion()
+    test_render(d, r)
+    print("ALL OK")
