@@ -19,8 +19,8 @@ def res(key, n, partial=(), body_bad=()):
     return r
 
 
-def fake_msg(uid=1, name="Алибек", uniq="vid1", chat_type="private"):
-    m = NS(from_user=NS(id=uid, full_name=name, is_bot=False), video=NS(file_unique_id=uniq, file_size=1000),
+def fake_msg(uid=1, name="Алибек", uniq="vid1", chat_type="private", size=None):
+    m = NS(from_user=NS(id=uid, full_name=name, is_bot=False), video=NS(file_unique_id=uniq, file_size=size or 1000 + sum(map(ord, uniq)), duration=12, width=720, height=1280),
            document=None, caption=None, chat=NS(type=chat_type, id=uid, title=None, full_name=name), reply_text=AsyncMock(), message_id=1)
     return m
 
@@ -64,7 +64,7 @@ async def scenario():
     first = bot.record_stats(m, [res("pushup", 10), res("squat", 20)])
     print(first)
     assert "Сегодня: отжиманий 10, приседаний 20 (всего 30)" in first and "рекорд" not in first
-    assert "уже засчитано" in bot.record_stats(m, [res("pushup", 10)]), "повторное видео не должно учитываться"
+    assert "уже присылали" in bot.record_stats(m, [res("pushup", 10)]), "повторное видео не должно учитываться"
     assert st.total(1) == 30
     second = bot.record_stats(fake_msg(uniq="vid2"), [res("pushup", 25)])
     assert "Новый личный рекорд подхода: отжиманий 25" in second, second
@@ -101,8 +101,8 @@ async def video_flow():
         if out is not None:
             Path(out).write_bytes(b"video")
         return [res("pushup", 3), res("squat", 0)]
-    def make(uniq="v9"):
-        m = fake_msg(uniq=uniq)
+    def make(uniq="v9", size=None):
+        m = fake_msg(uniq=uniq, size=size)
         m.video.get_file = AsyncMock(return_value=NS(download_to_drive=AsyncMock()))
         m.reply_video = AsyncMock(); m.reply_text = AsyncMock(return_value=NS(delete=AsyncMock()))
         return m
@@ -115,6 +115,15 @@ async def video_flow():
         last = m.reply_text.call_args
         assert "Отжимание: 3" in last[0][0] and last[1]["reply_markup"] is not None
         assert st.total(1) == 3
+        # то же видео второй раз: отклоняется сразу, без анализа
+        calls = pv.call_count
+        again = make(); await bot.analyze_video(again, None)
+        assert pv.call_count == calls and "уже присылали" in again.reply_text.call_args[0][0]
+        # тот же ролик, загруженный заново (другой file_unique_id, те же длительность, размер и разрешение)
+        reup = make(uniq="другой-номер", size=again.video.file_size); await bot.analyze_video(reup, None)
+        assert pv.call_count == calls and "уже присылали" in reup.reply_text.call_args[0][0]
+        assert st.total(1) == 3
+        # видео без повторов не «сгорает»: его можно прислать заново
         # по запросу
         m2 = make()
         await bot.send_marked_video(m2, None)

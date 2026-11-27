@@ -170,6 +170,19 @@ class Stats:
         self.data["vids"][unique_id] = self.clock()
         self._changed()
 
+    def video_seen(self, keys: list) -> Optional[float]:
+        """Когда это видео уже засчитывали (по любому из признаков), либо None."""
+        for k in keys:
+            if k in self.data["vids"]:
+                return self.data["vids"][k]
+        return None
+
+    def mark_videos(self, keys: list) -> None:
+        now = self.clock()
+        for k in keys:
+            self.data["vids"][k] = now
+        self._changed()
+
     def set_name(self, uid: int, name: str) -> None:
         cur = self.data["names"].get(str(uid))
         if not cur or cur[1] != name:

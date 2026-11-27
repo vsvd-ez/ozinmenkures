@@ -249,11 +249,26 @@ async def on_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await analyze_video(msg, exercise_from_caption(msg.caption))
 
 
+def video_keys(msg) -> list:
+    """Признаки видео для защиты от повторной отправки: номер файла в Telegram и «отпечаток»
+    (отправитель, длительность, размер, разрешение): ловит и тот же ролик, загруженный заново."""
+    m = _media(msg)
+    uid = msg.from_user.id if msg.from_user else 0
+    fp = "|".join(str(getattr(m, a, None) or 0) for a in ("duration", "file_size", "width", "height"))
+    return [f"u|{m.file_unique_id}", f"fp|{uid}|{fp}"]
+
+
+def duplicate_text(first_ts: float) -> str:
+    day = report.human_date(STATS.today(first_ts))
+    return (f"🔁 Это видео уже присылали ({day}), оно уже засчитано. Повторно присланные видео я не принимаю, "
+            "чтобы рейтинг был честным. Пришлите новый подход!")
+
+
 def record_stats(msg, counted: list) -> str:
-    media = _media(msg)
     uid, day = msg.from_user.id, STATS.today()
-    if STATS.has_video(media.file_unique_id):
-        return "ℹ️ Это видео уже засчитано раньше, в статистику второй раз не добавляю."
+    seen = STATS.video_seen(video_keys(msg))
+    if seen is not None:  # страховка: другой компьютер мог засчитать это же видео только что
+        return duplicate_text(seen)
     before_total = STATS.total(uid)
     goal = STATS.goal(uid)
     goal_before = bool(goal) and sum(STATS.day_totals(day).get(uid, {}).values()) >= goal
@@ -262,7 +277,7 @@ def record_stats(msg, counted: list) -> str:
         STATS.add_reps(day, uid, r.exercise.key, r.total, clean_count(r))
     # рекорд подхода: только если раньше уже были подходы (первое видео рекордом не считаем)
     new_prs = [r.exercise.key for r in counted if prior[r.exercise.key] > 0 and r.total > prior[r.exercise.key]]
-    STATS.mark_video(media.file_unique_id)
+    STATS.mark_videos(video_keys(msg))
     block = report.progress_block(STATS, uid, day)
     ach = report.achievements(STATS, uid, before_total, new_prs, goal_before, day)
     return block + ("\n\n" + "\n".join(ach) if ach else "")
@@ -307,6 +322,10 @@ async def analyze_video(video_msg, forced: str | None) -> None:
     media = _media(video_msg)
     if _too_big(media):
         await video_msg.reply_text(TOO_BIG)
+        return
+    seen = STATS.video_seen(video_keys(video_msg)) if video_msg.from_user else None
+    if seen is not None:  # то же видео уже засчитано: не разбираем и не принимаем
+        await video_msg.reply_text(duplicate_text(seen))
         return
     status = await video_msg.reply_text("Анализирую видео, это займёт несколько секунд…")
     path = out = None
