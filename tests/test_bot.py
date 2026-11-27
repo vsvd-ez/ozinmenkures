@@ -67,12 +67,10 @@ async def scenario():
     stranger = fake_msg(uid=99, chat_type="supergroup"); stranger.chat.id = -100999; u, c = fake_update(stranger)
     await bot.cmd_storage(u, c)
     assert "только владелец" in stranger.reply_text.call_args[0][0] and bot.SYNCER.chat_id == -100123
-    # в группе чужие ролики без подписи игнорируются
+    # в группе видео разбирается и без подписи
     grp = fake_msg(chat_type="group"); grp.chat.id = -5; u, c = fake_update(grp)
     bot.analyze_video = AsyncMock(); await bot.on_video(u, c)
-    bot.analyze_video.assert_not_called()
-    grp.caption = "мои отжимания"; await bot.on_video(u, c)
-    bot.analyze_video.assert_called_once()
+    bot.analyze_video.assert_called_once_with(grp, None)
     # регистрация имени и чата
     new = fake_msg(uid=7, name="Дана"); u, c = fake_update(new); await bot.register(u, c)
     assert st.name(7) == "Дана" and 7 in st.report_chats()

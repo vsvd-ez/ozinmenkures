@@ -23,7 +23,6 @@ from sync import Broadcaster, Syncer
 log = logging.getLogger("bot")
 BOT_NAME = "Ozinmen Kures"
 MAX_BYTES = 20 * 1024 * 1024  # лимит Bot API на скачивание файла
-GROUP_TRIGGERS = ("отжим", "присед", "push", "squat", "зачет", "зачёт")  # в группах реагируем только на подписанные видео
 
 # настраивается в build_app()
 WORK: Path = Path("work")
@@ -47,7 +46,7 @@ HELP = (
     "/top: рейтинг за день, неделю и всё время\n"
     "/goal 50: дневная цель в повторах\n"
     "/mute и /unmute: выключить или включить ежедневные итоги в этом чате\n\n"
-    "В группе подпишите видео словом «отжимания» или «приседания», иначе я его не трогаю."
+    "Работаю и в группах: достаточно отправить видео, подписи не нужны."
 )
 
 
@@ -224,8 +223,6 @@ async def on_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = update.message
     if _media(msg) is None:
         return
-    if msg.chat.type != "private" and not any(t in (msg.caption or "").lower() for t in GROUP_TRIGGERS):
-        return  # в группах не реагируем на чужие ролики
     await analyze_video(msg, exercise_from_caption(msg.caption))
 
 
