@@ -81,6 +81,7 @@ class Result:
     angle_max: Optional[float] = None
     detected_ratio: float = 0.0
     frames_share: float = 1.0  # доля кадров, где тело в позе этого упражнения
+    diag: dict = field(default_factory=dict)  # как снято: видны ли ноги, спереди или сбоку
 
     @property
     def total(self) -> int:
@@ -302,6 +303,22 @@ def orientation_deg(data: VideoData, side: str) -> np.ndarray:
     return ang
 
 
+def diagnose(data: VideoData, side: str) -> dict:
+    """Как снято видео: видны ли ноги и снимали ли спереди (плечи широкие относительно торса)."""
+    j = LEFT if side == "left" else RIGHT
+    lm = data.landmarks
+    legs = np.minimum.reduce([lm[:, j["hip"], 2], lm[:, j["knee"], 2], lm[:, j["ankle"], 2]])
+    legs_visible = float(np.mean(legs >= MIN_VIS))
+    ok = np.minimum.reduce([lm[:, i, 2] for i in (11, 12, 23, 24)]) >= MIN_VIS
+    frontal = None
+    if ok.sum() >= 5:
+        sw = np.hypot(*(lm[ok, 11, :2] - lm[ok, 12, :2]).T)
+        mid_s, mid_h = (lm[ok, 11, :2] + lm[ok, 12, :2]) / 2, (lm[ok, 23, :2] + lm[ok, 24, :2]) / 2
+        torso = np.hypot(*(mid_s - mid_h).T)
+        frontal = float(np.median(sw / (torso + 1e-9)))  # сбоку ~0.1-0.4, спереди ~0.7-1.2
+    return {"legs_visible": legs_visible, "frontal_ratio": frontal}
+
+
 def analyze(data: VideoData, cfg: ExerciseConfig, mask: Optional[np.ndarray] = None,
             side: Optional[str] = None) -> Result:
     side = side or pick_side(data)
@@ -342,6 +359,9 @@ def analyze_auto(data: VideoData, forced: Optional[str] = None) -> list:
         else:
             mask = (orient < ORIENT_SPLIT) if key == "pushup" else (orient >= ORIENT_SPLIT)
         out.append(analyze(data, cfg, mask, side))
+    diag = diagnose(data, side)
+    for r in out:
+        r.diag = diag
     return out
 
 
@@ -423,13 +443,15 @@ def render(video_path: Path, data: VideoData, results, out_path: Path, max_side:
 
 # ---------------------------------------------------------------- всё вместе
 
-def process_video(video_path: Path, forced_key: Optional[str], out_path: Path, model_path: Path,
+def process_video(video_path: Path, forced_key: Optional[str], out_path: Optional[Path], model_path: Path,
                   progress: Optional[Callable[[float], None]] = None) -> list:
-    """Возвращает список Result (по одному на упражнение). forced_key=None: определить автоматически."""
+    """Возвращает список Result (по одному на упражнение). forced_key=None: определить автоматически.
+    Ролик с разметкой создаётся только если указан out_path."""
     data = detect_landmarks(video_path, model_path, progress=progress)
     ratio = float(np.mean(~np.isnan(data.landmarks[:, 0, 0])))
     if ratio < 0.1:
         raise VideoError("Не удалось найти человека в кадре. Нужно, чтобы тело было видно целиком.")
     results = analyze_auto(data, forced_key)
-    render(video_path, data, results, out_path)
+    if out_path is not None:
+        render(video_path, data, results, out_path)
     return results

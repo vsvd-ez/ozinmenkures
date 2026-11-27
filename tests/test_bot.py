@@ -10,6 +10,8 @@ import bot
 from analyzer import EXERCISES, Rep, Result
 from stats import Stats
 
+REAL_ANALYZE = bot.analyze_video  # другие тесты подменяют его заглушкой
+
 
 def res(key, n, partial=(), body_bad=()):
     r = Result(EXERCISES[key], "left", detected_ratio=1.0)
@@ -31,6 +33,13 @@ def setup():
     st = Stats(Path(tempfile.mkdtemp()) / "s.json", "aaaa", 5)
     bot.build_app("123456:" + "A" * 35, Path(tempfile.mkdtemp()), Path("."), st, {})
     return st
+
+
+def test_hints():
+    z = res("squat", 0); z.diag = {"legs_visible": 0.05, "frontal_ratio": 0.9}
+    txt = bot.format_results([z])
+    print(txt)
+    assert "Ноги видны только в 5%" in txt and "снимали спереди" in txt
 
 
 def test_format():
@@ -76,6 +85,43 @@ async def scenario():
     assert st.name(7) == "Дана" and 7 in st.report_chats()
 
 
+async def video_flow():
+    """Обычное видео: только текст и кнопка. Ролик с разметкой: только по запросу."""
+    from unittest.mock import patch
+    bot.analyze_video = REAL_ANALYZE
+    st = setup()
+    def fake_process(path, forced, out, model, progress=None):
+        if out is not None:
+            Path(out).write_bytes(b"video")
+        return [res("pushup", 3), res("squat", 0)]
+    def make(uniq="v9"):
+        m = fake_msg(uniq=uniq)
+        m.video.get_file = AsyncMock(return_value=NS(download_to_drive=AsyncMock()))
+        m.reply_video = AsyncMock(); m.reply_text = AsyncMock(return_value=NS(delete=AsyncMock()))
+        return m
+    with patch.object(bot, "process_video", side_effect=fake_process) as pv, \
+         patch.object(bot, "ensure_model", return_value=Path("m")):
+        m = make()
+        await bot.analyze_video(m, None)
+        assert not m.reply_video.called, "видео с разметкой не должно отправляться само"
+        assert pv.call_args[0][2] is None, "ролик не должен даже рендериться"
+        last = m.reply_text.call_args
+        assert "Отжимание: 3" in last[0][0] and last[1]["reply_markup"] is not None
+        assert st.total(1) == 3
+        # по запросу
+        m2 = make()
+        await bot.send_marked_video(m2, None)
+        assert m2.reply_video.called and pv.call_args[0][2] is not None
+        assert st.total(1) == 3, "запрос видео не должен добавлять повторы"
+        # /video без ответа на видео
+        cmd = fake_msg(); cmd.reply_to_message = None; u, c = fake_update(cmd)
+        await bot.cmd_video(u, c)
+        assert "ответом на видео" in cmd.reply_text.call_args[0][0]
+        cmd2 = fake_msg(); cmd2.reply_to_message = m2; u, c = fake_update(cmd2)
+        m2.reply_video.reset_mock(); await bot.cmd_video(u, c)
+        assert m2.reply_video.called
+
+
 async def post_init_scenario():
     """Запуск фоновых задач бота (синхронизация, рассылка) на поддельном Bot."""
     from unittest.mock import PropertyMock, patch
@@ -97,4 +143,4 @@ async def post_init_scenario():
 
 
 if __name__ == "__main__":
-    test_format(); asyncio.run(scenario()); asyncio.run(post_init_scenario()); print("BOT OK")
+    test_format(); test_hints(); asyncio.run(scenario()); asyncio.run(video_flow()); asyncio.run(post_init_scenario()); print("BOT OK")

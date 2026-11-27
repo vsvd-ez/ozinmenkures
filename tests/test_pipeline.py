@@ -5,7 +5,7 @@ from pathlib import Path
 import cv2, numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from analyzer import EXERCISES, VideoData, analyze, analyze_auto, render, RepCounter
+from analyzer import EXERCISES, VideoData, analyze, analyze_auto, diagnose, render, RepCounter
 
 FPS, W, H = 30, 640, 480
 rng = np.random.default_rng(1)
@@ -108,6 +108,19 @@ def test_auto_mixed():
     return data, list(res.values())
 
 
+def test_diagnose():
+    data = squat_data(make_curve([85, 90]))
+    d = diagnose(data, "left")
+    assert d["legs_visible"] > 0.95, d
+    close = VideoData(FPS, W, H, 1, data.landmarks.copy())
+    close.landmarks[:, 23:29] = np.nan  # ног не видно (камера слишком близко)
+    assert diagnose(close, "left")["legs_visible"] == 0.0
+    front = VideoData(FPS, W, H, 1, data.landmarks.copy())
+    front.landmarks[:, 12] = front.landmarks[:, 11] + np.array([90, 0, 0], dtype=np.float32)  # широкие плечи = вид спереди
+    front.landmarks[:, 24] = front.landmarks[:, 23] + np.array([70, 0, 0], dtype=np.float32)
+    assert diagnose(front, "left")["frontal_ratio"] > 0.6
+
+
 def test_no_motion():
     r = analyze(squat_data(np.full(120, 170.0)), EXERCISES["squat"])
     assert r.total == 0
@@ -135,6 +148,7 @@ if __name__ == "__main__":
     test_pushup_counts()
     md, mr = test_auto_mixed()
     test_noise_and_gaps()
+    test_diagnose()
     test_no_motion()
     test_render(d, r)
     test_render(md, mr)

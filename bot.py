@@ -11,9 +11,10 @@ import time
 import uuid
 from pathlib import Path
 
-from telegram import BotCommand, Update
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import BadRequest, Conflict
-from telegram.ext import (Application, ApplicationBuilder, CommandHandler, ContextTypes, MessageHandler, filters)
+from telegram.ext import (Application, ApplicationBuilder, CallbackQueryHandler, CommandHandler, ContextTypes,
+                          MessageHandler, filters)
 
 import report
 from analyzer import Result, VideoError, ensure_model, process_video
@@ -45,6 +46,7 @@ HELP = (
     "/me: моя статистика, серия, рекорды\n"
     "/top: рейтинг за день, неделю и всё время\n"
     "/goal 50: дневная цель в повторах\n"
+    "/video: ответьте этой командой на видео, чтобы получить ролик с разметкой повторов\n"
     "/mute и /unmute: выключить или включить ежедневные итоги в этом чате\n\n"
     "Работаю и в группах: достаточно отправить видео, подписи не нужны."
 )
@@ -78,6 +80,20 @@ def clean_count(r: Result) -> int:
     return sum(1 for x in r.reps if x.full_depth and x.body_ok)
 
 
+def shooting_hints(results: list) -> list:
+    """Подсказки, как снимать, если ноги не видны или съёмка спереди."""
+    d = results[0].diag if results else {}
+    hints = []
+    legs = d.get("legs_visible")
+    if legs is not None and legs < 0.6:
+        hints.append(f"📷 Ноги видны только в {legs * 100:.0f}% кадров. Отойдите дальше или отодвиньте камеру, "
+                     "чтобы в кадре было всё тело от головы до ног.")
+    fr = d.get("frontal_ratio")
+    if fr is not None and fr > 0.6:
+        hints.append("📷 Похоже, вы снимали спереди. Поставьте камеру сбоку (человек боком к ней): так углы суставов читаются точнее.")
+    return hints
+
+
 def format_results(results: list) -> str:
     """Главное: «Отжимание: 10 / Приседание: 20», затем замечания по технике."""
     counted = [r for r in results if r.total > 0]
@@ -88,8 +104,10 @@ def format_results(results: list) -> str:
             txt += (f"Угол сустава в видео менялся от {best.angle_min:.0f}° до {best.angle_max:.0f}° "
                     f"(для «{best.exercise.title.lower()}» нужно примерно от {best.exercise.up_thr:.0f}° вверху "
                     f"до {best.exercise.down_thr:.0f}° и меньше внизу). ")
-        txt += ("Проверьте, что тело видно целиком, камера стоит сбоку, а упражнение выполняется "
-                "с полным разгибанием в верхней точке.")
+        hints = shooting_hints(results)
+        txt += "\n\n".join(hints) if hints else (
+            "Проверьте, что тело видно целиком, камера стоит сбоку, а упражнение выполняется "
+            "с полным разгибанием в верхней точке.")
         return txt
     lines = [f"{report.EX_ONE[r.exercise.key]}: {r.total}" for r in counted]
     notes = []
@@ -103,6 +121,7 @@ def format_results(results: list) -> str:
             notes.append(f"⚠️ {t}: тело не по прямой, повторы № {nums}")
         if r.detected_ratio < 0.7 and r.frames_share > 0.5:
             notes.append(f"ℹ️ {t}: тело было хорошо видно не во всех кадрах, результат может быть неточным")
+    notes += shooting_hints(results)
     return "\n".join(lines + ([""] + notes if notes else []))
 
 
@@ -246,29 +265,54 @@ def record_stats(msg, counted: list) -> str:
 
 
 
-async def analyze_video(video_msg, forced: str | None) -> None:
-    media = _media(video_msg)
-    if media.file_size and media.file_size > MAX_BYTES:
-        await video_msg.reply_text("Файл больше 20 МБ, Telegram не даёт боту его скачать. "
-                                   "Отправьте ролик покороче или в меньшем качестве.")
-        return
+def video_button() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton("🎬 Видео с разметкой", callback_data="vid")]])
+
+
+async def _process(video_msg, forced: str | None, want_video: bool):
+    """Скачивает видео и анализирует. Ролик с разметкой делается только по запросу."""
     cleanup_old()
     token = uuid.uuid4().hex[:10]
     path, out = WORK / f"{token}.mp4", WORK / f"{token}_out.mp4"
+    f = await _media(video_msg).get_file()
+    await f.download_to_drive(path)
+    async with busy:
+        model = await asyncio.to_thread(ensure_model, MODELS, MODEL_VARIANT)
+        results = await asyncio.to_thread(process_video, path, forced, out if want_video else None, model)
+    return results, path, out
+
+
+def _remove(*paths) -> None:
+    for p in paths:
+        try:
+            if p is not None:
+                Path(p).unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _too_big(media) -> bool:
+    return bool(media.file_size and media.file_size > MAX_BYTES)
+
+
+TOO_BIG = ("Файл больше 20 МБ, Telegram не даёт боту его скачать. "
+           "Отправьте ролик покороче или в меньшем качестве.")
+
+
+async def analyze_video(video_msg, forced: str | None) -> None:
+    media = _media(video_msg)
+    if _too_big(media):
+        await video_msg.reply_text(TOO_BIG)
+        return
     status = await video_msg.reply_text("Анализирую видео, это займёт несколько секунд…")
+    path = out = None
     try:
-        f = await media.get_file()
-        await f.download_to_drive(path)
-        async with busy:
-            model = await asyncio.to_thread(ensure_model, MODELS, MODEL_VARIANT)
-            results = await asyncio.to_thread(process_video, path, forced, out, model)
+        results, path, out = await _process(video_msg, forced, False)
         text = format_results(results)
         counted = [r for r in results if r.total > 0]
         if counted and video_msg.from_user:
             text += "\n\n" + record_stats(video_msg, counted)
-        await video_msg.reply_text(text)
-        with open(out, "rb") as fh:
-            await video_msg.reply_video(fh, caption="Разметка повторов", read_timeout=180, write_timeout=180)
+        await video_msg.reply_text(text, reply_markup=video_button())
     except VideoError as e:
         await video_msg.reply_text(str(e))
     except BadRequest as e:
@@ -277,15 +321,63 @@ async def analyze_video(video_msg, forced: str | None) -> None:
         log.exception("Ошибка обработки видео")
         await video_msg.reply_text("Что-то пошло не так при обработке видео. Попробуйте ещё раз.")
     finally:
-        for p in (path, out):
-            try:
-                p.unlink(missing_ok=True)
-            except OSError:
-                pass
+        _remove(path, out)
         try:
             await status.delete()
         except Exception:  # noqa: BLE001
             pass
+
+
+async def send_marked_video(video_msg, forced: str | None) -> None:
+    """Ролик с разметкой повторов: только по запросу (кнопка или /video)."""
+    if _too_big(_media(video_msg)):
+        await video_msg.reply_text(TOO_BIG)
+        return
+    status = await video_msg.reply_text("Готовлю видео с разметкой…")
+    path = out = None
+    try:
+        _, path, out = await _process(video_msg, forced, True)
+        with open(out, "rb") as fh:
+            await video_msg.reply_video(fh, caption="Разметка повторов", read_timeout=180, write_timeout=180)
+    except VideoError as e:
+        await video_msg.reply_text(str(e))
+    except Exception:  # noqa: BLE001
+        log.exception("Ошибка подготовки видео")
+        await video_msg.reply_text("Не получилось подготовить видео. Попробуйте ещё раз.")
+    finally:
+        _remove(path, out)
+        try:
+            await status.delete()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+async def on_video_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    if not allowed(update):
+        await q.answer()
+        return
+    orig = q.message.reply_to_message  # исходное видео: состояние хранить не нужно
+    if _media(orig) is None:
+        await q.answer("Не вижу исходное видео. Отправьте его ещё раз.", show_alert=True)
+        return
+    await q.answer("Готовлю видео…")
+    try:
+        await q.edit_message_reply_markup(reply_markup=None)  # чтобы не нажимали повторно
+    except Exception:  # noqa: BLE001
+        pass
+    await send_marked_video(orig, exercise_from_caption(orig.caption))
+
+
+async def cmd_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/video в ответ на видео: прислать ролик с разметкой."""
+    if not allowed(update):
+        return
+    orig = update.message.reply_to_message
+    if _media(orig) is None:
+        await update.message.reply_text("Отправьте команду /video ответом на видео, для которого нужен ролик с разметкой.")
+        return
+    await send_marked_video(orig, exercise_from_caption(orig.caption))
 
 
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -321,6 +413,7 @@ def build_app(token: str, work_dir: Path, models_dir: Path, stats: Stats, cfg: d
             await bot.set_my_commands([
                 BotCommand("me", "моя статистика"), BotCommand("top", "рейтинг"),
                 BotCommand("goal", "дневная цель, например /goal 50"),
+                BotCommand("video", "видео с разметкой (ответом на видео)"),
                 BotCommand("mute", "выключить ежедневные итоги"), BotCommand("unmute", "включить ежедневные итоги"),
                 BotCommand("help", "как пользоваться")])
         except Exception as e:  # noqa: BLE001
@@ -347,6 +440,8 @@ def build_app(token: str, work_dir: Path, models_dir: Path, stats: Stats, cfg: d
     app.add_handler(CommandHandler("unmute", cmd_unmute))
     app.add_handler(CommandHandler("storage", cmd_storage))
     app.add_handler(CommandHandler("sync", cmd_sync))
+    app.add_handler(CommandHandler("video", cmd_video))
+    app.add_handler(CallbackQueryHandler(on_video_button, pattern=r"^vid$"))
     app.add_handler(MessageHandler(filters.VIDEO | filters.Document.VIDEO, on_video))
     app.add_error_handler(on_error)
     return app
