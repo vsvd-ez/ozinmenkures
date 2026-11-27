@@ -46,24 +46,18 @@ def _tk():
 
 
 def info(text: str) -> None:
-    try:
-        from tkinter import messagebox
-        root = _tk()
-        messagebox.showinfo(APP_NAME, text, parent=root)
-        root.destroy()
-    except Exception:  # noqa: BLE001
-        print(text)
+    if os.name == "nt":
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(0, text, APP_NAME, 0x40 | 0x40000)  # значок «i», поверх окон
+        return
+    print(text)
 
 
 def yes_no(text: str) -> bool:
-    try:
-        from tkinter import messagebox
-        root = _tk()
-        ans = messagebox.askyesno(APP_NAME, text, parent=root)
-        root.destroy()
-        return bool(ans)
-    except Exception:  # noqa: BLE001
-        return input(text + " [y/n] ").strip().lower().startswith("y")
+    if os.name == "nt":
+        import ctypes
+        return ctypes.windll.user32.MessageBoxW(0, text, APP_NAME, 0x24 | 0x40000) == 6  # Да/Нет, 6 = «Да»
+    return input(text + " [y/n] ").strip().lower().startswith("y")
 
 
 def ask_token() -> str | None:
@@ -151,6 +145,9 @@ def selftest() -> int:
         render(src, data, res, dst)  # запись видео + ffmpeg
         assert dst.exists() and dst.stat().st_size > 1000, "не получился выходной ролик"
         subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-version"], check=True, capture_output=True)
+        import pystray
+        icon = pystray.Icon(APP_NAME, make_icon_image(), "test")  # значок собирается, окно не показываем
+        assert icon is not None
         out.write_text("OK", encoding="utf-8")
         return 0
     except Exception as e:  # noqa: BLE001
@@ -159,9 +156,58 @@ def selftest() -> int:
         return 1
 
 
+# ---------------------------------------------------------------- значок в трее
+
+def make_icon_image():
+    from PIL import Image, ImageDraw
+    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.ellipse((2, 2, 62, 62), fill=(30, 136, 229, 255))
+    d.rectangle((14, 29, 50, 35), fill="white")  # гриф гантели
+    d.rounded_rectangle((8, 18, 17, 46), radius=3, fill="white")
+    d.rounded_rectangle((47, 18, 56, 46), radius=3, fill="white")
+    d.ellipse((38, 38, 62, 62), fill=(46, 204, 64, 255), outline="white", width=3)  # зелёный индикатор «работает»
+    return img
+
+
+def run_with_tray(cfg: dict) -> None:
+    """Бот работает в фоновом потоке, а в главном потоке живёт значок возле часов."""
+    import threading
+    import pystray
+
+    def open_log(icon, item):
+        if os.name == "nt":
+            os.startfile(LOG)  # noqa: S606
+
+    def toggle_autostart(icon, item):
+        cfg["autostart"] = not cfg.get("autostart", False)
+        save_config(cfg)
+        set_autostart(cfg["autostart"])
+
+    def quit_app(icon, item):
+        icon.stop()
+
+    menu = pystray.Menu(
+        pystray.MenuItem("FitBot: бот работает", None, enabled=False),
+        pystray.MenuItem("Запускать вместе с Windows", toggle_autostart,
+                         checked=lambda item: bool(cfg.get("autostart"))),
+        pystray.MenuItem("Открыть журнал", open_log),
+        pystray.MenuItem("Выход (остановить бота)", quit_app),
+    )
+    icon = pystray.Icon(APP_NAME, make_icon_image(), "FitBot: бот работает", menu)
+
+    def worker():
+        run_forever(cfg, in_thread=True)
+        os._exit(0)  # бот завершился сам (например, неверный токен): убираем и значок
+
+    threading.Thread(target=worker, daemon=True, name="bot").start()
+    icon.run()
+    os._exit(0)
+
+
 # ---------------------------------------------------------------- запуск
 
-def run_forever(cfg: dict) -> None:
+def run_forever(cfg: dict, in_thread: bool = False) -> None:
     import asyncio
     from telegram import Update
     from telegram.error import InvalidToken
@@ -179,7 +225,8 @@ def run_forever(cfg: dict) -> None:
         try:
             app = bot.build_app(token, APP_DIR / "work", models, allowed_ids, cfg.get("pose_model", "full"))
             log.info("Бот запущен")
-            app.run_polling(bootstrap_retries=-1, close_loop=False, allowed_updates=Update.ALL_TYPES)
+            app.run_polling(bootstrap_retries=-1, close_loop=False, allowed_updates=Update.ALL_TYPES,
+                            **({"stop_signals": None} if in_thread else {}))
             return
         except InvalidToken:
             log.error("Неверный токен")
@@ -219,11 +266,16 @@ def main() -> int:
             cfg["autostart"] = yes_no("Запускать бота автоматически при входе в Windows?\n"
                                       "(рекомендуется, чтобы он работал всегда)")
         save_config(cfg)
-        info("Готово! Бот запущен и работает в фоне, окна не будет.\n"
-             "Напишите ему в Telegram /start.\nЖурнал работы: fitbot.log рядом с программой.")
+        info("Готово! Бот запущен и работает в фоне.\n"
+             "Значок FitBot появится возле часов (если его не видно, нажмите стрелку «^» в трее).\n"
+             "Напишите боту в Telegram /start.")
     if "autostart" in cfg:
         set_autostart(bool(cfg["autostart"]))  # заодно обновит путь, если exe перенесли
-    run_forever(cfg)
+    try:
+        run_with_tray(cfg)  # обычный путь: значок в трее + бот в фоне
+    except Exception:  # noqa: BLE001  (нет графической среды и т. п.)
+        log.exception("Значок в трее недоступен, работаю без него")
+        run_forever(cfg)
     return 0
 
 

@@ -11,6 +11,8 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
+    env:
+      PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@v4
 
@@ -40,6 +42,7 @@ jobs:
           --add-data "models;models"
           --collect-all mediapipe
           --collect-all imageio_ffmpeg
+          --collect-submodules pystray
           main.py
 
       - name: Self-test the exe (model, MediaPipe, OpenCV, ffmpeg inside the bundle)

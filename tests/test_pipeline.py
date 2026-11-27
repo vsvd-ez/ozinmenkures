@@ -1,5 +1,6 @@
 """Проверка без камеры и без модели позы: синтетический «человечек» + настоящие счётчик, углы и рендер."""
 import sys, tempfile
+sys.stdout.reconfigure(encoding="utf-8")
 from pathlib import Path
 import cv2, numpy as np
 

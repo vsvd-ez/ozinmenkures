@@ -3,3 +3,5 @@ opencv-python>=4.9
 numpy
 python-telegram-bot>=21
 imageio-ffmpeg
+pystray
+pillow
