@@ -9,3 +9,5 @@ fitbot.log*
 selftest.txt
 __pycache__/
 .venv/
+stats.json
+stats.bak

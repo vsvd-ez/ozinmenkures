@@ -5,8 +5,7 @@ from pathlib import Path
 import cv2, numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from analyzer import EXERCISES, VideoData, analyze, render, RepCounter
-from bot import format_result
+from analyzer import EXERCISES, VideoData, analyze, analyze_auto, render, RepCounter
 
 FPS, W, H = 30, 640, 480
 rng = np.random.default_rng(1)
@@ -64,7 +63,6 @@ def test_squat_counts():
     print("squat:", r.total, "partial:", [x.number for x in r.partial], "angles", round(r.angle_min), round(r.angle_max))
     assert r.total == 6, r.total
     assert [x.number for x in r.partial] == [3, 6]
-    print(format_result(r))
     return data, r
 
 
@@ -81,7 +79,6 @@ def test_pushup_counts():
     print("pushup:", r.total, "partial:", [x.number for x in r.partial], "body_bad:", [x.number for x in r.body_bad])
     assert r.total == 5, r.total
     assert len(r.body_bad) >= 1
-    print(format_result(r))
 
 
 def test_noise_and_gaps():
@@ -92,10 +89,28 @@ def test_noise_and_gaps():
     assert r.total == 4, r.total
 
 
+def test_auto_mixed():
+    """В одном видео сначала 5 отжиманий, потом 4 приседания: бот сам разделяет и считает каждое."""
+    elbow = make_curve([70, 75, 80, 72, 78], top=165)
+    pu = pushup_data(elbow, np.full(len(elbow), 176.0))
+    sq = squat_data(make_curve([85, 90, 80, 95]))
+    data = VideoData(FPS, W, H, 1, np.concatenate([pu.landmarks, sq.landmarks]))
+    res = {r.exercise.key: r for r in analyze_auto(data)}
+    print("auto: pushup", res["pushup"].total, "squat", res["squat"].total)
+    assert res["pushup"].total == 5, res["pushup"].total
+    assert res["squat"].total == 4, res["squat"].total
+    only_sq = {r.exercise.key: r for r in analyze_auto(squat_data(make_curve([85, 90, 80])))}
+    assert only_sq["squat"].total == 3 and only_sq["pushup"].total == 0
+    only_pu = {r.exercise.key: r for r in analyze_auto(pu)}
+    assert only_pu["pushup"].total == 5 and only_pu["squat"].total == 0
+    forced = analyze_auto(squat_data(make_curve([85, 90])), forced="squat")
+    assert len(forced) == 1 and forced[0].total == 2
+    return data, list(res.values())
+
+
 def test_no_motion():
     r = analyze(squat_data(np.full(120, 170.0)), EXERCISES["squat"])
     assert r.total == 0
-    print(format_result(r))
 
 
 def test_render(data, r):
@@ -105,7 +120,7 @@ def test_render(data, r):
     for _ in range(len(data.landmarks)):
         w.write(np.full((H, W, 3), 40, np.uint8))
     w.release()
-    render(src, data, r, out)
+    render(src, data, r if isinstance(r, list) else [r], out)
     cap = cv2.VideoCapture(str(out))
     n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     fourcc = int(cap.get(cv2.CAP_PROP_FOURCC)).to_bytes(4, "little").decode(errors="replace")
@@ -118,7 +133,9 @@ def test_render(data, r):
 if __name__ == "__main__":
     d, r = test_squat_counts()
     test_pushup_counts()
+    md, mr = test_auto_mixed()
     test_noise_and_gaps()
     test_no_motion()
     test_render(d, r)
+    test_render(md, mr)
     print("ALL OK")

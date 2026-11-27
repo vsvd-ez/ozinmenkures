@@ -37,6 +37,7 @@ class VideoError(Exception):
 class ExerciseConfig:
     key: str
     title: str
+    en: str  # подпись на видео (OpenCV рисует только латиницу)
     joints: tuple  # три сустава, между ними считается угол (середина - вершина угла)
     down_thr: float  # угол ниже этого значения = вошли в нижнюю фазу
     up_thr: float  # угол выше этого значения = вернулись наверх (повтор завершён)
@@ -46,9 +47,9 @@ class ExerciseConfig:
 
 
 EXERCISES = {
-    "squat": ExerciseConfig("squat", "Приседания", ("hip", "knee", "ankle"),
+    "squat": ExerciseConfig("squat", "Приседания", "Squats", ("hip", "knee", "ankle"),
                             down_thr=125, up_thr=158, full_thr=100),
-    "pushup": ExerciseConfig("pushup", "Отжимания", ("shoulder", "elbow", "wrist"),
+    "pushup": ExerciseConfig("pushup", "Отжимания", "Push-ups", ("shoulder", "elbow", "wrist"),
                              down_thr=115, up_thr=150, full_thr=95, check_body=True),
 }
 
@@ -79,6 +80,7 @@ class Result:
     angle_min: Optional[float] = None
     angle_max: Optional[float] = None
     detected_ratio: float = 0.0
+    frames_share: float = 1.0  # доля кадров, где тело в позе этого упражнения
 
     @property
     def total(self) -> int:
@@ -284,14 +286,35 @@ class RepCounter:
         return None
 
 
-def analyze(data: VideoData, cfg: ExerciseConfig) -> Result:
-    side = pick_side(data)
+ORIENT_SPLIT = 45.0  # градусов от горизонтали: меньше = лежит (отжимания), больше = стоит (приседания)
+
+
+def orientation_deg(data: VideoData, side: str) -> np.ndarray:
+    """Угол линии «плечо → ноги» от горизонтали: ~10-30° в отжиманиях, ~70-90° в приседаниях."""
+    j = LEFT if side == "left" else RIGHT
+    lm = data.landmarks
+    ang = np.full(len(lm), np.nan)
+    for name in ("hip", "knee", "ankle"):  # самая дальняя от плеча видимая точка перекрывает предыдущие
+        s, a = lm[:, j["shoulder"]], lm[:, j[name]]
+        ok = np.minimum(s[:, 2], a[:, 2]) >= MIN_VIS
+        dx, dy = np.abs(a[:, 0] - s[:, 0]), np.abs(a[:, 1] - s[:, 1])
+        ang = np.where(ok, np.degrees(np.arctan2(dy, dx + 1e-9)), ang)
+    return ang
+
+
+def analyze(data: VideoData, cfg: ExerciseConfig, mask: Optional[np.ndarray] = None,
+            side: Optional[str] = None) -> Result:
+    side = side or pick_side(data)
     j = LEFT if side == "left" else RIGHT
     a, b, c = (j[n] for n in cfg.joints)
     angles = smooth(_angle_series(data.landmarks, a, b, c))
     body = None
     if cfg.check_body:
         body = smooth(_angle_series(data.landmarks, j["shoulder"], j["hip"], j["ankle"]))
+    if mask is not None:  # считаем только кадры, где человек в позе этого упражнения
+        angles = np.where(mask, angles, np.nan)
+        if body is not None:
+            body = np.where(mask, body, np.nan)
 
     counter = RepCounter(cfg)
     for i, ang in enumerate(angles):
@@ -299,9 +322,27 @@ def analyze(data: VideoData, cfg: ExerciseConfig) -> Result:
 
     valid = ~np.isnan(angles)
     res = Result(cfg, side, counter.reps, detected_ratio=float(valid.mean()))
+    res.frames_share = 1.0 if mask is None else float(np.mean(mask))
     if valid.any():
         res.angle_min, res.angle_max = float(np.nanmin(angles)), float(np.nanmax(angles))
     return res
+
+
+def analyze_auto(data: VideoData, forced: Optional[str] = None) -> list:
+    """Сам определяет упражнение по положению тела в каждом кадре.
+    В одном видео могут быть и отжимания, и приседания: считаем каждое по своим кадрам."""
+    side = pick_side(data)
+    orient = smooth(orientation_deg(data, side), max_gap=15, win=9)
+    out = []
+    for key, cfg in EXERCISES.items():
+        if forced:
+            if key != forced:
+                continue
+            mask = None
+        else:
+            mask = (orient < ORIENT_SPLIT) if key == "pushup" else (orient >= ORIENT_SPLIT)
+        out.append(analyze(data, cfg, mask, side))
+    return out
 
 
 # ---------------------------------------------------------------- видео со скелетом
@@ -326,15 +367,18 @@ def _encode_h264(src: Path, dst: Path) -> None:
         shutil.copyfile(src, dst)
 
 
-def render(video_path: Path, data: VideoData, result: Result, out_path: Path, max_side: int = 720) -> None:
-    cfg = result.exercise
-    j = LEFT if result.side == "left" else RIGHT
-    work = {j[n] for n in cfg.joints}
+def render(video_path: Path, data: VideoData, results, out_path: Path, max_side: int = 720) -> None:
+    if isinstance(results, Result):
+        results = [results]
+    side = results[0].side if results else "left"
+    j = LEFT if side == "left" else RIGHT
+    work = {j[n] for r in results for n in r.exercise.joints}
     cap, _ = _open(video_path, 10 ** 6)
-    tmp_dir = Path(tempfile.mkdtemp(prefix="fitbot_"))
+    tmp_dir = Path(tempfile.mkdtemp(prefix="ozinmen_"))
     raw = tmp_dir / "raw.mp4"
     writer = cv2.VideoWriter(str(raw), cv2.VideoWriter_fourcc(*"mp4v"), data.fps, (data.width, data.height))
     flash = int(data.fps * 0.8)
+    all_reps = sorted(((rep.frame, rep) for r in results for rep in r.reps), key=lambda t: t[0])
     idx = k = 0
     try:
         while k < len(data.landmarks):
@@ -352,16 +396,21 @@ def render(video_path: Path, data: VideoData, result: Result, out_path: Path, ma
                     if lm[n, 2] >= MIN_VIS:
                         cv2.circle(frame, (int(lm[n, 0]), int(lm[n, 1])), 7 if n in work else 4,
                                    (0, 255, 255) if n in work else (255, 255, 255), -1, cv2.LINE_AA)
-                done = [r for r in result.reps if r.frame <= k]
-                _put(frame, f"Reps: {len(done)}", (16, 44), 1.2, (80, 255, 80), 3)
+                y = 44
+                shown = [(r.exercise.en, sum(1 for x in r.reps if x.frame <= k)) for r in results]
+                shown = [t for t in shown if t[1] > 0] or shown[:1]
+                for label, n in shown:
+                    _put(frame, f"{label}: {n}", (16, y), 1.1, (80, 255, 80), 3)
+                    y += 46
+                done = [rep for f, rep in all_reps if f <= k]
                 if done and k - done[-1].frame < flash:
                     last = done[-1]
                     if not last.full_depth:
-                        _put(frame, "Partial range", (16, 90), 0.9, (60, 60, 255))
+                        _put(frame, "Partial range", (16, y), 0.9, (60, 60, 255))
                     elif not last.body_ok:
-                        _put(frame, "Keep body straight", (16, 90), 0.9, (60, 60, 255))
+                        _put(frame, "Keep body straight", (16, y), 0.9, (60, 60, 255))
                     else:
-                        _put(frame, "Good", (16, 90), 0.9, (80, 255, 80))
+                        _put(frame, "Good", (16, y), 0.9, (80, 255, 80))
                 writer.write(frame)
                 k += 1
             idx += 1
@@ -374,13 +423,13 @@ def render(video_path: Path, data: VideoData, result: Result, out_path: Path, ma
 
 # ---------------------------------------------------------------- всё вместе
 
-def process_video(video_path: Path, exercise_key: str, out_path: Path, model_path: Path,
-                  progress: Optional[Callable[[float], None]] = None) -> Result:
-    cfg = EXERCISES[exercise_key]
+def process_video(video_path: Path, forced_key: Optional[str], out_path: Path, model_path: Path,
+                  progress: Optional[Callable[[float], None]] = None) -> list:
+    """Возвращает список Result (по одному на упражнение). forced_key=None: определить автоматически."""
     data = detect_landmarks(video_path, model_path, progress=progress)
     ratio = float(np.mean(~np.isnan(data.landmarks[:, 0, 0])))
     if ratio < 0.1:
         raise VideoError("Не удалось найти человека в кадре. Нужно, чтобы тело было видно целиком.")
-    result = analyze(data, cfg)
-    render(video_path, data, result, out_path)
-    return result
+    results = analyze_auto(data, forced_key)
+    render(video_path, data, results, out_path)
+    return results

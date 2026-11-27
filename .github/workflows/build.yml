@@ -1,4 +1,4 @@
-name: Build FitBot.exe
+name: Build OzinmenKures.exe
 
 on:
   push:
@@ -33,12 +33,15 @@ jobs:
           Invoke-WebRequest -Uri "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/latest/pose_landmarker_full.task" -OutFile "models/pose_landmarker_full.task"
           (Get-Item models/pose_landmarker_full.task).Length
 
-      - name: Unit tests (synthetic skeleton)
-        run: python tests/test_pipeline.py
+      - name: Unit tests (skeleton, statistics, sync)
+        run: |
+          python tests/test_pipeline.py
+          python tests/test_stats.py
+          python tests/test_bot.py
 
       - name: Build single exe
         run: >
-          pyinstaller --onefile --noconsole --name FitBot
+          pyinstaller --onefile --noconsole --name OzinmenKures
           --add-data "models;models"
           --collect-all mediapipe
           --collect-all imageio_ffmpeg
@@ -48,15 +51,15 @@ jobs:
       - name: Self-test the exe (model, MediaPipe, OpenCV, ffmpeg inside the bundle)
         shell: pwsh
         run: |
-          $p = Start-Process dist\FitBot.exe -ArgumentList "--selftest" -Wait -PassThru
+          $p = Start-Process dist\OzinmenKures.exe -ArgumentList "--selftest" -Wait -PassThru
           if (Test-Path dist\selftest.txt) { Get-Content dist\selftest.txt }
           if ($p.ExitCode -ne 0) { exit 1 }
-          (Get-Item dist\FitBot.exe).Length
+          (Get-Item dist\OzinmenKures.exe).Length
 
       - uses: actions/upload-artifact@v4
         with:
-          name: FitBot
-          path: dist/FitBot.exe
+          name: OzinmenKures
+          path: dist/OzinmenKures.exe
 
       - name: Publish to Releases
         if: github.ref == 'refs/heads/main'
@@ -66,4 +69,4 @@ jobs:
         run: |
           gh release delete latest --yes --cleanup-tag 2>$null
           $global:LASTEXITCODE = 0
-          gh release create latest dist\FitBot.exe --title "FitBot (latest build)" --notes "Скачайте FitBot.exe и запустите. Подробности в README."
+          gh release create latest dist\OzinmenKures.exe --title "Ozinmen Kures (latest build)" --notes "Скачайте OzinmenKures.exe и запустите. Подробности в README."

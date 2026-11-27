@@ -1,4 +1,4 @@
-"""Точка входа FitBot: один exe, который сам просит токен, включает автозапуск и держит бота живым."""
+"""Точка входа Ozinmen Kures: один exe, который сам просит токен, включает автозапуск и держит бота живым."""
 from __future__ import annotations
 
 import json
@@ -15,7 +15,9 @@ RES_DIR = Path(getattr(sys, "_MEIPASS", APP_DIR))  # внутри exe лежит
 CONFIG = APP_DIR / "config.json"
 LOG = APP_DIR / "fitbot.log"
 TOKEN_RE = re.compile(r"^\d{6,}:[\w-]{30,}$")
-APP_NAME = "FitBot"
+APP_NAME = "Ozinmen Kures"
+RUN_VALUE = "OzinmenKures"  # имя записи автозапуска в реестре
+OLD_RUN_VALUES = ("FitBot",)  # от прежней версии программы
 
 # Без консоли (окно exe скрыто) stdout/stderr отсутствуют, а библиотеки в них пишут.
 _log_stream = open(LOG, "a", encoding="utf-8", buffering=1)
@@ -100,11 +102,16 @@ def set_autostart(enable: bool) -> None:
     import winreg
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run",
                         0, winreg.KEY_SET_VALUE) as key:
+        for old in OLD_RUN_VALUES:
+            try:
+                winreg.DeleteValue(key, old)
+            except FileNotFoundError:
+                pass
         if enable:
-            winreg.SetValueEx(key, APP_NAME, 0, winreg.REG_SZ, f'"{sys.executable}"')
+            winreg.SetValueEx(key, RUN_VALUE, 0, winreg.REG_SZ, f'"{sys.executable}"')
         else:
             try:
-                winreg.DeleteValue(key, APP_NAME)
+                winreg.DeleteValue(key, RUN_VALUE)
             except FileNotFoundError:
                 pass
 
@@ -114,7 +121,7 @@ def already_running() -> bool:
     if os.name != "nt":
         return False
     import ctypes
-    ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\FitBotSingleInstance")
+    ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\OzinmenKuresSingleInstance")
     return ctypes.windll.kernel32.GetLastError() == 183  # ERROR_ALREADY_EXISTS
 
 
@@ -145,8 +152,13 @@ def selftest() -> int:
         render(src, data, res, dst)  # запись видео + ffmpeg
         assert dst.exists() and dst.stat().st_size > 1000, "не получился выходной ролик"
         subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-version"], check=True, capture_output=True)
+        import bot, report, sync  # noqa: F401  (проверяем, что все модули попали в exe)
+        from stats import Stats, decode, encode
+        st = Stats(None, "selftest")
+        st.add_reps("2026-01-01", 1, "squat", 3, 3)
+        assert decode(encode(st.data))["counts"], "статистика не кодируется"
         import pystray
-        icon = pystray.Icon(APP_NAME, make_icon_image(), "test")  # значок собирается, окно не показываем
+        icon = pystray.Icon(RUN_VALUE, make_icon_image(), "test")  # значок собирается, окно не показываем
         assert icon is not None
         out.write_text("OK", encoding="utf-8")
         return 0
@@ -188,13 +200,13 @@ def run_with_tray(cfg: dict) -> None:
         icon.stop()
 
     menu = pystray.Menu(
-        pystray.MenuItem("FitBot: бот работает", None, enabled=False),
+        pystray.MenuItem("Ozinmen Kures: бот работает", None, enabled=False),
         pystray.MenuItem("Запускать вместе с Windows", toggle_autostart,
                          checked=lambda item: bool(cfg.get("autostart"))),
         pystray.MenuItem("Открыть журнал", open_log),
         pystray.MenuItem("Выход (остановить бота)", quit_app),
     )
-    icon = pystray.Icon(APP_NAME, make_icon_image(), "FitBot: бот работает", menu)
+    icon = pystray.Icon(RUN_VALUE, make_icon_image(), "Ozinmen Kures: бот работает", menu)
 
     def worker():
         run_forever(cfg, in_thread=True)
@@ -214,16 +226,18 @@ def run_forever(cfg: dict, in_thread: bool = False) -> None:
 
     import bot
 
+    from stats import Stats
+
     models = RES_DIR / "models" if FROZEN else APP_DIR / "models"
     token = os.getenv("BOT_TOKEN") or cfg["token"]
-    allowed_ids = {int(x) for x in cfg.get("allowed_user_ids", [])}
+    stats = Stats(APP_DIR / "stats.json", cfg["instance_id"], float(cfg.get("utc_offset", 5)))
     delay = 5
     while True:
         started = time.time()
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         try:
-            app = bot.build_app(token, APP_DIR / "work", models, allowed_ids, cfg.get("pose_model", "full"))
+            app = bot.build_app(token, APP_DIR / "work", models, stats, cfg)
             log.info("Бот запущен")
             app.run_polling(bootstrap_retries=-1, close_loop=False, allowed_updates=Update.ALL_TYPES,
                             **({"stop_signals": None} if in_thread else {}))
@@ -232,7 +246,7 @@ def run_forever(cfg: dict, in_thread: bool = False) -> None:
             log.error("Неверный токен")
             cfg.pop("token", None)
             save_config(cfg)
-            info("Telegram не принял токен. Запустите FitBot ещё раз и введите правильный токен.")
+            info("Telegram не принял токен. Запустите Ozinmen Kures ещё раз и введите правильный токен.")
             return
         except Exception:  # noqa: BLE001
             log.exception("Бот упал, перезапускаю")
@@ -253,10 +267,14 @@ def main() -> int:
         CONFIG.unlink(missing_ok=True)
 
     if already_running():
-        info("FitBot уже работает в фоне.\nЧтобы остановить его, завершите процесс FitBot.exe в Диспетчере задач.")
+        info("Ozinmen Kures уже работает в фоне (значок возле часов).\nЧтобы остановить, выберите «Выход» в меню значка.")
         return 0
 
     cfg = load_config()
+    if not cfg.get("instance_id"):
+        import uuid
+        cfg["instance_id"] = uuid.uuid4().hex[:8]  # отличает этот компьютер от других в общей статистике
+        save_config(cfg)
     if not (os.getenv("BOT_TOKEN") or cfg.get("token")):
         token = ask_token()
         if not token:
@@ -267,7 +285,7 @@ def main() -> int:
                                       "(рекомендуется, чтобы он работал всегда)")
         save_config(cfg)
         info("Готово! Бот запущен и работает в фоне.\n"
-             "Значок FitBot появится возле часов (если его не видно, нажмите стрелку «^» в трее).\n"
+             "Значок Ozinmen Kures появится возле часов (если его не видно, нажмите стрелку «^» в трее).\n"
              "Напишите боту в Telegram /start.")
     if "autostart" in cfg:
         set_autostart(bool(cfg["autostart"]))  # заодно обновит путь, если exe перенесли
