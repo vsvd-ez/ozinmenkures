@@ -42,6 +42,13 @@ def test_hints():
     assert "Ноги видны только в 5%" in txt and "снимали спереди" in txt
 
 
+def test_approx():
+    r = res("squat", 4); r.approx = True; r.diag = {"legs_visible": 0.0, "frontal_ratio": None}
+    txt = bot.format_results([res("pushup", 0), r])
+    print(txt)
+    assert txt.startswith("Приседание: ≈4") and "считал по движению" in txt and "Ноги видны только" not in txt
+
+
 def test_format():
     txt = bot.format_results([res("pushup", 10), res("squat", 20, partial=(2, 5))])
     print(txt)
@@ -143,4 +150,4 @@ async def post_init_scenario():
 
 
 if __name__ == "__main__":
-    test_format(); test_hints(); asyncio.run(scenario()); asyncio.run(video_flow()); asyncio.run(post_init_scenario()); print("BOT OK")
+    test_format(); test_hints(); test_approx(); asyncio.run(scenario()); asyncio.run(video_flow()); asyncio.run(post_init_scenario()); print("BOT OK")

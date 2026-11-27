@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import warnings
 import tempfile
 import urllib.request
 from dataclasses import dataclass, field
@@ -82,6 +83,8 @@ class Result:
     detected_ratio: float = 0.0
     frames_share: float = 1.0  # доля кадров, где тело в позе этого упражнения
     diag: dict = field(default_factory=dict)  # как снято: видны ли ноги, спереди или сбоку
+    joint_share: float = 1.0  # доля кадров, где нужные суставы видны (иначе считаем по движению тела)
+    approx: bool = False  # True: посчитано по движению тела, техника не проверялась
 
     @property
     def total(self) -> int:
@@ -340,25 +343,139 @@ def analyze(data: VideoData, cfg: ExerciseConfig, mask: Optional[np.ndarray] = N
     valid = ~np.isnan(angles)
     res = Result(cfg, side, counter.reps, detected_ratio=float(valid.mean()))
     res.frames_share = 1.0 if mask is None else float(np.mean(mask))
+    res.joint_share = float(valid.sum() / max(1, (mask.sum() if mask is not None else len(valid))))
     if valid.any():
         res.angle_min, res.angle_max = float(np.nanmin(angles)), float(np.nanmax(angles))
     return res
 
 
+# ---------------------------------------------------------------- счёт по движению (если тело видно не целиком)
+
+def _signal_y(data: VideoData, ids, min_share: float = 0.5) -> Optional[np.ndarray]:
+    """Вертикальное положение центра указанных точек (только по видимым), либо None, если видны редко."""
+    lm = data.landmarks
+    rows = np.vstack([np.where(lm[:, i, 2] >= MIN_VIS, lm[:, i, 1], np.nan) for i in ids])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        y = np.nanmean(rows, axis=0)
+    return y if float(np.mean(~np.isnan(y))) >= min_share else None
+
+
+def _scale_px(data: VideoData) -> Optional[float]:
+    """Масштаб тела в пикселях: ширина плеч (или оценка по ушам и глазам, если плеч не видно)."""
+    lm = data.landmarks
+
+    def med(a: int, b: int) -> Optional[float]:
+        ok = np.minimum(lm[:, a, 2], lm[:, b, 2]) >= MIN_VIS
+        if ok.sum() < 5:
+            return None
+        return float(np.median(np.hypot(*(lm[ok, a, :2] - lm[ok, b, :2]).T)))
+
+    for a, b, k in ((11, 12, 1.0), (7, 8, 2.6), (3, 6, 4.4)):
+        v = med(a, b)
+        if v:
+            return v * k
+    return None
+
+
+def count_cycles(y: np.ndarray, need_amp: float, fps: float) -> list:
+    """Считает циклы «вверх-вниз» по вертикальному положению (y растёт вниз). Возвращает номера кадров."""
+    valid = y[~np.isnan(y)]
+    if len(valid) < 15:
+        return []
+    lo, hi = np.percentile(valid, [3, 97])
+    amp = hi - lo
+    if amp < need_amp:
+        return []
+    t_up, t_down = lo + 0.35 * amp, lo + 0.65 * amp  # гистерезис: два порога
+    min_gap = max(3, int(0.3 * fps))
+    state, reps, last = None, [], -10 ** 9
+    for i, v in enumerate(y):
+        if np.isnan(v):
+            continue
+        if state is None:
+            if v <= t_up:
+                state = "up"
+        elif state == "up":
+            if v >= t_down:
+                state = "down"
+        elif v <= t_up:
+            state = "up"
+            if i - last >= min_gap:
+                reps.append(i)
+                last = i
+    return reps
+
+
+def _motion_reps(data: VideoData, key: str, frame_mask: Optional[np.ndarray]) -> list:
+    groups = {"squat": [(23, 24), (11, 12), (0,)], "pushup": [(11, 12), (0,)]}[key]
+    y = next((sy for sy in (_signal_y(data, g) for g in groups) if sy is not None), None)
+    if y is None:
+        return []
+    if frame_mask is not None:
+        y = np.where(frame_mask, y, np.nan)
+    y = smooth(y, max_gap=10, win=5)
+    scale = _scale_px(data)
+    min_amp = 0.6 if key == "squat" else 0.35  # размах в долях ширины плеч
+    need = max(min_amp * scale if scale else 0.0, 0.05 * data.height)  # и не меньше 5% высоты кадра
+    return count_cycles(y, need, data.fps)
+
+
+def _fill_motion(r: Result, data: VideoData, key: str, frame_mask: Optional[np.ndarray]) -> None:
+    frames = _motion_reps(data, key, frame_mask)
+    if frames:
+        r.reps = [Rep(i + 1, f, float("nan"), True, True) for i, f in enumerate(frames)]
+        r.approx = True
+
+
+def _looks_like_pushup(data: VideoData, side: str) -> bool:
+    """Тело видно только сверху: локоть сгибается синхронно с движением плеч = отжимания."""
+    j = LEFT if side == "left" else RIGHT
+    elbow = smooth(_angle_series(data.landmarks, j["shoulder"], j["elbow"], j["wrist"]))
+    sy = next((y for y in (_signal_y(data, g) for g in ((11, 12), (0,))) if y is not None), None)
+    if sy is None:
+        return False
+    sy = smooth(sy)
+    ok = ~np.isnan(elbow) & ~np.isnan(sy)
+    if ok.sum() < 15:
+        return False
+    if np.percentile(elbow[ok], 95) - np.percentile(elbow[ok], 5) < 35:
+        return False
+    with np.errstate(invalid="ignore"):
+        r = np.corrcoef(elbow[ok], sy[ok])[0, 1]
+    return bool(abs(r) >= 0.5)
+
+
 def analyze_auto(data: VideoData, forced: Optional[str] = None) -> list:
     """Сам определяет упражнение по положению тела в каждом кадре.
-    В одном видео могут быть и отжимания, и приседания: считаем каждое по своим кадрам."""
+    В одном видео могут быть и отжимания, и приседания: считаем каждое по своим кадрам.
+    Если нужные суставы не видны (тело в кадре не целиком), считает по движению тела."""
     side = pick_side(data)
     orient = smooth(orientation_deg(data, side), max_gap=15, win=9)
-    out = []
-    for key, cfg in EXERCISES.items():
-        if forced:
-            if key != forced:
-                continue
-            mask = None
+    have_orient = float(np.mean(~np.isnan(orient))) >= 0.3
+
+    def mask_for(key: str) -> Optional[np.ndarray]:
+        if forced or not have_orient:
+            return None
+        return (orient < ORIENT_SPLIT) if key == "pushup" else (orient >= ORIENT_SPLIT)
+
+    out = [analyze(data, cfg, mask_for(key), side) for key, cfg in EXERCISES.items() if not forced or key == forced]
+    by = {r.exercise.key: r for r in out}
+
+    if not have_orient and not forced:
+        # видно только верх тела: выбираем упражнение по движению рук и плеч
+        if _looks_like_pushup(data, side):
+            by["squat"].reps = []
+            if by["pushup"].total == 0:
+                _fill_motion(by["pushup"], data, "pushup", None)
         else:
-            mask = (orient < ORIENT_SPLIT) if key == "pushup" else (orient >= ORIENT_SPLIT)
-        out.append(analyze(data, cfg, mask, side))
+            by["pushup"].reps = []
+            _fill_motion(by["squat"], data, "squat", None)
+    else:
+        for key, r in by.items():
+            if r.total == 0 and r.joint_share < 0.5 and (forced or r.frames_share > 0.2):
+                _fill_motion(r, data, key, mask_for(key))
+
     diag = diagnose(data, side)
     for r in out:
         r.diag = diag

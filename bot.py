@@ -85,7 +85,7 @@ def shooting_hints(results: list) -> list:
     d = results[0].diag if results else {}
     hints = []
     legs = d.get("legs_visible")
-    if legs is not None and legs < 0.6:
+    if legs is not None and legs < 0.6 and not any(r.approx for r in results):
         hints.append(f"📷 Ноги видны только в {legs * 100:.0f}% кадров. Отойдите дальше или отодвиньте камеру, "
                      "чтобы в кадре было всё тело от головы до ног.")
     fr = d.get("frontal_ratio")
@@ -109,10 +109,14 @@ def format_results(results: list) -> str:
             "Проверьте, что тело видно целиком, камера стоит сбоку, а упражнение выполняется "
             "с полным разгибанием в верхней точке.")
         return txt
-    lines = [f"{report.EX_ONE[r.exercise.key]}: {r.total}" for r in counted]
+    lines = [f"{report.EX_ONE[r.exercise.key]}: {'≈' if r.approx else ''}{r.total}" for r in counted]
     notes = []
     for r in counted:
         t = report.EX_ONE[r.exercise.key]
+        if r.approx:
+            notes.append(f"ℹ️ {t}: тело видно не целиком, поэтому считал по движению. Счёт приблизительный, "
+                         "технику не проверял. Если я ошибся с упражнением, подпишите видео «отжимания» или «приседания».")
+            continue
         if r.partial:
             nums = ", ".join(str(x.number) for x in r.partial)
             notes.append(f"⚠️ {t}: неполная амплитуда, повторы № {nums}")

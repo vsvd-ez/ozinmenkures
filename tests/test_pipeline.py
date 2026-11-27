@@ -108,6 +108,35 @@ def test_auto_mixed():
     return data, list(res.values())
 
 
+def hide(data, ids):
+    lm = data.landmarks.copy()
+    lm[:, ids] = np.nan
+    return VideoData(data.fps, data.width, data.height, data.stride, lm)
+
+
+def test_partial_body():
+    """Тело видно не целиком: считаем по движению (приседания) или по локтю (отжимания)."""
+    sq = squat_data(make_curve([85, 90, 80, 95]))
+    for name, hidden in (("ноги не видны", [25, 26, 27, 28]), ("видно только плечо", [23, 24, 25, 26, 27, 28])):
+        res = {r.exercise.key: r for r in analyze_auto(hide(sq, hidden))}
+        print(name, "->", {k: (v.total, v.approx) for k, v in res.items()})
+        assert res["squat"].total == 4 and res["squat"].approx and res["pushup"].total == 0, name
+    forced = analyze_auto(hide(sq, [25, 26, 27, 28]), forced="squat")
+    assert forced[0].total == 4
+
+    elbow = make_curve([70, 75, 80, 72, 78], top=165)
+    pu = pushup_data(elbow, np.full(len(elbow), 176.0))
+    res = {r.exercise.key: r for r in analyze_auto(hide(pu, [23, 27]))}  # бёдер и щиколоток нет
+    print("отжимания, только руки ->", {k: (v.total, v.approx) for k, v in res.items()})
+    assert res["pushup"].total == 5 and res["squat"].total == 0
+
+    # человек стоит и чуть покачивается: ничего считать не нужно
+    still = squat_data(np.full(150, 170.0) + rng.normal(0, 1.5, 150))
+    for variant in (still, hide(still, [25, 26, 27, 28]), hide(still, [23, 24, 25, 26, 27, 28])):
+        r = analyze_auto(variant)
+        assert sum(x.total for x in r) == 0, [(x.exercise.key, x.total) for x in r]
+
+
 def test_diagnose():
     data = squat_data(make_curve([85, 90]))
     d = diagnose(data, "left")
@@ -148,6 +177,7 @@ if __name__ == "__main__":
     test_pushup_counts()
     md, mr = test_auto_mixed()
     test_noise_and_gaps()
+    test_partial_body()
     test_diagnose()
     test_no_motion()
     test_render(d, r)
