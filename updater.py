@@ -8,6 +8,8 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
+import threading
 import re
 import subprocess
 import urllib.request
@@ -76,8 +78,23 @@ def download(rel: Release, dest: Path, opener=urllib.request.urlopen, chunk: int
     if got != rel.size:
         part.unlink(missing_ok=True)
         raise RuntimeError(f"скачано {got} байт вместо {rel.size}")
-    os.replace(part, dest)
+    replace_retry(part, dest)
     return dest
+
+
+def replace_retry(src: Path, dst: Path, tries: int = 90, pause: float = 1.0) -> None:
+    """Переименование с повторами: сразу после скачивания файл может на время занять антивирус (WinError 32)."""
+    for i in range(tries):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if i == tries - 1:
+                raise
+            time.sleep(pause)
+
+
+LOCK = threading.Lock()  # одно обновление за раз: фоновая проверка и ручная не должны писать в один файл
 
 
 def verify(new_exe: Path, timeout: float = 300) -> bool:

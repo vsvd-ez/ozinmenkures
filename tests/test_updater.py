@@ -38,6 +38,26 @@ def test_download():
     assert not (d / "bad.exe").exists() and not (d / "bad.part").exists()
 
 
+def test_replace_retry():
+    """Файл занят на пару секунд (антивирус): переименование ждёт и проходит."""
+    d = Path(tempfile.mkdtemp())
+    (d / "a.part").write_bytes(b"1")
+    calls = []
+    real = os.replace
+
+    def flaky(s, t):
+        calls.append(1)
+        if len(calls) < 3:
+            raise PermissionError(32, "занят")
+        real(s, t)
+    updater.os.replace = flaky
+    try:
+        updater.replace_retry(d / "a.part", d / "a.exe", pause=0.01)
+    finally:
+        updater.os.replace = real
+    assert len(calls) == 3 and (d / "a.exe").read_bytes() == b"1"
+
+
 def test_script():
     s = updater.swap_script(Path("C:/Users/Иван/50%/new.exe"), Path("C:/Users/Иван/50%/app.exe"))
     assert "50%%" in s and "--restarted" in s and "move /y" in s and "chcp 65001" in s
@@ -64,5 +84,5 @@ def test_windows_swap():
 
 
 if __name__ == "__main__":
-    test_check(); test_download(); test_script(); test_windows_swap()
+    test_check(); test_download(); test_replace_retry(); test_script(); test_windows_swap()
     print("UPDATER OK")

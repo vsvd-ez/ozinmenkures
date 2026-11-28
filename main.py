@@ -241,11 +241,15 @@ def update_check() -> tuple:
         return f"Не удалось проверить обновления: {e}", None
     if rel is None:
         return f"Установлена последняя версия (сборка {cur}).", None
+    if not updater.LOCK.acquire(blocking=False):
+        return f"Версия {rel.build} уже скачивается, подождите минуту.", None
     try:
         new = updater.prepare(DATA_DIR / "update", rel)
     except Exception as e:  # noqa: BLE001
         log.exception("Обновление не установлено")
         return f"Нашёл версию {rel.build}, но обновить не получилось: {e}", None
+    finally:
+        updater.LOCK.release()
 
     def apply() -> None:
         log.info("Применяю обновление %s -> %s", cur, rel.build)
