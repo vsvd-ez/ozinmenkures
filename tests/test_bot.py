@@ -32,7 +32,7 @@ def fake_update(msg, args=None):
 
 def setup():
     st = Stats(Path(tempfile.mkdtemp()) / "s.json", "aaaa", 5)
-    bot.build_app("123456:" + "A" * 35, Path(tempfile.mkdtemp()), Path("."), st, {})
+    bot.build_app("123456:" + "A" * 35, Path(tempfile.mkdtemp()), Path("."), st, {"language": "ru"})
     return st
 
 
@@ -180,6 +180,30 @@ async def health_flow():
     bot.HEALTH.update(online=None, fails=0, net_error=None)
 
 
+async def kazakh_flow():
+    """Казахский: все ответы по-казахски, но Отжимания и Приседания остаются русскими."""
+    import i18n
+    setup()
+    i18n.set_lang("kk")
+    try:
+        assert bot.format_results([res("pushup", 10), res("squat", 12)]) == "10 Отжиманий\n12 Приседаний"
+        assert "Қайталау есептелмеді" in bot.format_results([res("pushup", 0), res("squat", 0)])
+        m = fake_msg(); u, c = fake_update(m); await bot.start(u, c)
+        assert "Сәлем" in m.reply_text.call_args[0][0]
+        for cmd, args in ((bot.cmd_goal, ["50"]), (bot.cmd_me, []), (bot.cmd_top, []), (bot.cmd_mute, []), (bot.cmd_status, [])):
+            m = fake_msg(); u, c = fake_update(m, args); await cmd(u, c)
+            txt = m.reply_text.call_args[0][0]
+            assert not any(w in txt for w in ("Сегодня", "Цель", "Всего", "работает ✅")), (cmd.__name__, txt)
+            print("kk", cmd.__name__, "|", txt.splitlines()[0])
+        assert "бұрын жіберілген" in bot.duplicate_text(time.time())
+        assert bot.ago(1000, 1000 + 7200) == "2 сағ бұрын" and bot.duration(3700) == "1 сағ 1 мин"
+        assert i18n.dyn("Не удалось открыть видео. Попробуйте отправить другой файл (mp4/mov).").startswith("Бейнені")
+        import report
+        assert report.human_date("2026-11-28") == "28 қараша" and report.reps_word(5) == "5 қайталау"
+    finally:
+        i18n.set_lang("ru")
+
+
 async def update_flow():
     """/update: владелец обновляет, чужой получает отказ, «последняя версия» ничего не перезапускает."""
     st = setup()
@@ -201,7 +225,7 @@ async def post_init_scenario():
     from unittest.mock import PropertyMock, patch
     from telegram.ext import Application
     st = Stats(None, "aaaa", 5)
-    app = bot.build_app("123456:" + "A" * 35, Path(tempfile.mkdtemp()), Path("."), st, {"storage_chat_id": -100777})
+    app = bot.build_app("123456:" + "A" * 35, Path(tempfile.mkdtemp()), Path("."), st, {"storage_chat_id": -100777, "language": "ru"})
     fake = NS(get_my_name=AsyncMock(return_value=NS(name="x")), set_my_name=AsyncMock(), set_my_commands=AsyncMock(),
               get_my_short_description=AsyncMock(return_value=NS(short_description="")),
               get_chat=AsyncMock(return_value=NS(pinned_message=None)), send_document=AsyncMock(
@@ -217,4 +241,4 @@ async def post_init_scenario():
 
 
 if __name__ == "__main__":
-    test_format(); asyncio.run(scenario()); asyncio.run(video_flow()); asyncio.run(health_flow()); asyncio.run(update_flow()); asyncio.run(status_flow()); asyncio.run(post_init_scenario()); print("BOT OK")
+    test_format(); asyncio.run(scenario()); asyncio.run(video_flow()); asyncio.run(health_flow()); asyncio.run(kazakh_flow()); asyncio.run(update_flow()); asyncio.run(status_flow()); asyncio.run(post_init_scenario()); print("BOT OK")

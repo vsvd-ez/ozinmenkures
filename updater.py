@@ -121,7 +121,8 @@ def verify(new_exe: Path, timeout: float = 300) -> bool:
 
 def prepare(update_dir: Path, rel: Release, do_verify: bool = True) -> Path:
     """Скачивает и проверяет новую версию. Возвращает путь к готовому файлу."""
-    new = download(rel, update_dir / NEW_NAME)
+    # имя каждый раз новое: недокачанный или занятый антивирусом файл прошлой попытки не мешает
+    new = download(rel, update_dir / f"OzinmenKures.{rel.build}.{int(time.time())}.exe")
     if do_verify:
         set_status("verifying", "Проверяю скачанную версию…", None)
     if do_verify and not verify(new):

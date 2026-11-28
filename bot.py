@@ -18,7 +18,9 @@ from telegram.ext import (Application, ApplicationBuilder, CallbackQueryHandler,
                           MessageHandler, filters)
 
 import coord
+import i18n
 import report
+from i18n import tr
 from analyzer import Result, VideoError, ensure_model, process_video
 from stats import Stats
 from sync import Broadcaster, Syncer
@@ -43,25 +45,6 @@ HEALTH = {"started": time.time(), "online": None, "last_ok": 0.0, "last_update":
           "videos": 0, "failed": 0, "net_error": None, "fails": 0, "rtt": None}
 COORD: coord.Coordinator | None = None
 busy: asyncio.Semaphore = asyncio.Semaphore(1)
-
-HELP = (
-    "Привет! Я Ozinmen Kures: считаю отжимания и приседания по видео, веду рейтинг и статистику.\n\n"
-    "Просто пришлите видео подхода, а упражнение я определю сама. Можно и оба упражнения в одном видео.\n\n"
-    "Как снимать:\n"
-    "• камера неподвижна, человек виден целиком, от головы до ног;\n"
-    "• ракурс сбоку (или под 45°), не спереди;\n"
-    "• хорошее освещение, одежда не сливается с фоном;\n"
-    "• до 2 минут, файл до 20 МБ.\n\n"
-    "Команды:\n"
-    "/me: моя статистика, серия, рекорды\n"
-    "/top: рейтинг за день, неделю и всё время\n"
-    "/goal 50: дневная цель в повторах\n"
-    "/video: ответьте этой командой на видео, чтобы получить ролик с разметкой повторов\n"
-    "/status: работает ли бот, на каких компьютерах, когда была последняя ошибка\n"
-    "/mute и /unmute: выключить или включить ежедневные итоги в этом чате\n\n"
-    "Работаю и в группах: достаточно отправить видео, подписи не нужны."
-)
-
 
 def allowed(update: Update) -> bool:
     return not ALLOWED or bool(update.effective_user and update.effective_user.id in ALLOWED)
@@ -109,7 +92,7 @@ def format_results(results: list) -> str:
     """Только счёт: «12 Приседаний» и «10 Отжиманий», каждое с новой строки."""
     counted = [r for r in results if r.total > 0]
     if not counted:
-        return "Повторов не засчитано. Снимите сбоку, чтобы тело было видно целиком."
+        return tr("zero")
     order = {"pushup": 0, "squat": 1}
     return "\n".join(f"{r.total} {report.plural(r.total, report.EX_FORMS[r.exercise.key])}"
                      for r in sorted(counted, key=lambda r: order[r.exercise.key]))
@@ -133,7 +116,7 @@ async def register(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if allowed(update):
-        await update.message.reply_text(HELP)
+        await update.message.reply_text(tr("help"))
 
 
 async def cmd_me(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -153,26 +136,25 @@ async def cmd_goal(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     arg = context.args[0] if context.args else ""
     if arg.isdigit() and 1 <= int(arg) <= 2000:
         STATS.set_goal(uid, int(arg))
-        await update.message.reply_text(f"🎯 Цель на день: {int(arg)} повторов. Я буду показывать прогресс после каждого видео.")
-    elif arg in ("0", "off", "выкл"):
+        await update.message.reply_text(tr("goal_set", n=int(arg)))
+    elif arg in ("0", "off", "выкл", "өшір"):
         STATS.set_goal(uid, 0)
-        await update.message.reply_text("Цель убрана.")
+        await update.message.reply_text(tr("goal_off"))
     else:
         g = STATS.goal(uid)
-        await update.message.reply_text((f"Ваша цель: {g} повторов в день. " if g else "Цель не задана. ")
-                                        + "Чтобы поставить, напишите например /goal 50 (отжимания и приседания суммируются).")
+        await update.message.reply_text((tr("goal_now", g=g) if g else tr("goal_none")) + tr("goal_how"))
 
 
 async def cmd_mute(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if allowed(update):
         STATS.set_muted(update.effective_chat.id, True)
-        await update.message.reply_text("Ежедневные итоги в этом чате выключены. Вернуть: /unmute")
+        await update.message.reply_text(tr("muted"))
 
 
 async def cmd_unmute(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if allowed(update):
         STATS.set_muted(update.effective_chat.id, False)
-        await update.message.reply_text("Ежедневные итоги в этом чате включены.")
+        await update.message.reply_text(tr("unmuted"))
 
 
 async def cmd_storage(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -181,15 +163,13 @@ async def cmd_storage(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         return
     msg, user, chat = update.message, update.effective_user, update.effective_chat
     if chat.type == "private":
-        await msg.reply_text(
-            "Создайте приватную группу (например, «Ozinmen Kures: данные»), добавьте туда меня, "
-            "сделайте администратором с правом закреплять сообщения и отправьте в ней команду /storage.")
+        await msg.reply_text(tr("storage_private"))
         return
     owner = STATS.owner()
     if owner is None:
         STATS.claim_owner(user.id)
     elif owner != user.id:
-        await msg.reply_text("Хранилище может настроить только владелец бота (тот, кто выполнил /storage первым).")
+        await msg.reply_text(tr("storage_owner"))
         return
     SYNCER.set_chat(chat.id)
     try:
@@ -197,11 +177,9 @@ async def cmd_storage(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await SYNCER.sync()
     except Exception as e:  # noqa: BLE001
         log.warning("Настройка хранилища: %s", e)
-        await msg.reply_text(f"Не получилось: {type(e).__name__}: {e}\n"
-                             "Проверьте, что я администратор группы и могу закреплять сообщения.")
+        await msg.reply_text(tr("storage_fail", err=f"{type(e).__name__}: {e}"))
         return
-    await msg.reply_text("✅ Готово. Эта группа теперь хранит общую статистику. Остальные компьютеры найдут её сами "
-                         "в течение пары минут. Группу можно заглушить и не удалять закреплённый файл.")
+    await msg.reply_text(tr("storage_ok"))
 
 
 async def cmd_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -210,17 +188,17 @@ async def cmd_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
     owner = STATS.owner()
     if owner is not None and owner != update.effective_user.id:
-        await update.message.reply_text("Обновлять бота может только владелец.")
+        await update.message.reply_text(tr("upd_owner"))
         return
     if UPDATE_HOOK is None:
-        await update.message.reply_text("Обновление недоступно.")
+        await update.message.reply_text(tr("upd_na"))
         return
-    await update.message.reply_text("Проверяю обновления…")
+    await update.message.reply_text(tr("upd_check"))
     status, apply = await asyncio.to_thread(UPDATE_HOOK)
     if apply is None:
-        await update.message.reply_text(status)
+        await update.message.reply_text(i18n.dyn(status))
         return
-    await update.message.reply_text(status + "\nПерезапускаюсь, это займёт около минуты.")
+    await update.message.reply_text(i18n.dyn(status) + tr("upd_restart"))
     await asyncio.sleep(1)
     apply()
 
@@ -228,57 +206,57 @@ async def cmd_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 def ago(ts: float, now: float | None = None) -> str:
     d = max(0, int((now or time.time()) - ts))
     if d < 90:
-        return f"{d} с назад"
+        return tr("ago_s", n=d)
     if d < 5400:
-        return f"{d // 60} мин назад"
+        return tr("ago_m", n=d // 60)
     if d < 172800:
-        return f"{d // 3600} ч назад"
-    return f"{d // 86400} дн назад"
+        return tr("ago_h", n=d // 3600)
+    return tr("ago_d", n=d // 86400)
 
 
 def duration(sec: float) -> str:
     sec = int(sec)
     d, h, m = sec // 86400, sec % 86400 // 3600, sec % 3600 // 60
-    return " ".join(x for x in (f"{d} дн" if d else "", f"{h} ч" if h else "", f"{m} мин" if m or not (d or h) else "") if x)
+    parts = [tr("dur_d", n=d) if d else "", tr("dur_h", n=h) if h else "", tr("dur_m", n=m) if m or not (d or h) else ""]
+    return " ".join(x for x in parts if x)
 
 
 def status_text(now: float | None = None) -> str:
     now = now or time.time()
     h = HEALTH
     online = h["online"]
-    head = ("работает ✅" if online else "НЕТ связи с Telegram ❌" if online is False else "запускается…")
+    head = tr("st_ok") if online else tr("st_off") if online is False else tr("st_start")
     lines = [f"{BOT_NAME}: {head}",
-             f"Этот компьютер: {HOST}" + (f", сборка {BUILD}" if BUILD else "") + f", работает {duration(now - h['started'])}"]
+             tr("st_pc", host=HOST, build=tr("st_build", n=BUILD) if BUILD else "", dur=duration(now - h["started"]))]
     if online is False and h["last_ok"]:
-        lines.append(f"Связь с Telegram пропала, последний ответ {ago(h['last_ok'], now)}."
-                     + (f" Причина: {h['net_error']}" if h.get("net_error") else ""))
+        lines.append(tr("st_lost", ago=ago(h["last_ok"], now)) + (tr("st_reason", err=h["net_error"]) if h.get("net_error") else ""))
     role = COORD.role() if COORD else "solo"
     if role == "standby":
         ld = COORD.leader
-        who = STATS.hosts().get(ld.inst, (0, ld.inst, 0))[1] if ld else "другой компьютер"
-        lines.append(f"Роль: резерв. Сообщения получает и видео считает {who}; я подхвачу работу, если он пропадёт.")
+        who = STATS.hosts().get(ld.inst, (0, ld.inst, 0))[1] if ld else tr("st_other")
+        lines.append(tr("st_standby", who=who))
     else:
-        lines.append("Роль: " + ("лидер, получаю сообщения и считаю видео" if role == "leader" else "одиночный режим"))
+        lines.append(tr("st_leader") if role == "leader" else tr("st_solo"))
     if h["rtt"] is not None:
-        lines.append(f"Отклик Telegram: {h['rtt'] * 1000:.0f} мс")
-    lines.append("Сейчас: " + ("анализирует видео" if busy.locked() else "свободен"))
-    lines.append(f"Видео с запуска: принято {h['videos']}, с ошибкой {h['failed']}"
-                 + (f". Последнее сообщение: {ago(h['last_update'], now)}" if h["last_update"] else ""))
+        lines.append(tr("st_rtt", ms=f"{h['rtt'] * 1000:.0f}"))
+    lines.append(tr("st_busy") if busy.locked() else tr("st_free"))
+    lines.append(tr("st_videos", ok=h["videos"], bad=h["failed"])
+                 + (tr("st_lastmsg", ago=ago(h["last_update"], now)) if h["last_update"] else ""))
     if h["last_error"]:
-        lines.append(f"Последняя ошибка: {h['last_error']}")
-    lines.append(f"Модель позы: {MODEL_VARIANT}")
+        lines.append(tr("st_lasterr", err=h["last_error"]))
+    lines.append(tr("st_model", m=MODEL_VARIANT))
     if SYNCER.chat_id is None:
-        lines.append("Общее хранилище: не настроено (/storage), статистика только на этом компьютере")
+        lines.append(tr("st_nostore"))
     else:
-        lines.append("Общее хранилище: " + ("синхронизация работает" if not SYNCER.last_error else f"ошибка: {SYNCER.last_error}"))
+        lines.append(tr("st_store_ok") if not SYNCER.last_error else tr("st_store_err", err=SYNCER.last_error))
     hosts = STATS.hosts()
     if len(hosts) > 1:
-        lines.append("Компьютеры:")
+        lines.append(tr("st_hosts"))
         for inst, (ts, name, build) in sorted(hosts.items(), key=lambda kv: -kv[1][0]):
             me = inst == STATS.inst
             alive = me and online is not False or now - ts < HEARTBEAT_EVERY * 2.5
-            lines.append(f"• {name}{' (этот)' if me else ''}" + (f", сборка {build}" if build else "") + ": "
-                         + ("работает" if alive else f"не отвечает, был {ago(ts, now)}"))
+            lines.append(f"• {name}{tr('st_this') if me else ''}" + (tr("st_build", n=build) if build else "") + ": "
+                         + (tr("st_up") if alive else tr("st_down", ago=ago(ts, now))))
     return "\n".join(lines)
 
 
@@ -322,13 +300,11 @@ async def cmd_sync(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update):
         return
     if SYNCER.chat_id is None:
-        await update.message.reply_text("Общее хранилище не настроено (команда /storage в приватной группе). "
-                                        "Сейчас статистика хранится только на этом компьютере.")
+        await update.message.reply_text(tr("sync_none"))
         return
     await SYNCER.sync_safe()
     err = SYNCER.last_error
-    await update.message.reply_text("Хранилище подключено, синхронизация работает." if not err
-                                    else f"Хранилище подключено, но синхронизация не удалась: {err}")
+    await update.message.reply_text(tr("sync_ok") if not err else tr("sync_err", err=err))
 
 
 # ---------------------------------------------------------------- видео
@@ -363,8 +339,7 @@ def video_keys(msg) -> list:
 
 def duplicate_text(first_ts: float) -> str:
     day = report.human_date(STATS.today(first_ts))
-    return (f"🔁 Это видео уже присылали ({day}), оно уже засчитано. Повторно присланные видео я не принимаю, "
-            "чтобы рейтинг был честным. Пришлите новый подход!")
+    return tr("dup", day=day)
 
 
 def record_stats(msg, counted: list) -> str:
@@ -388,7 +363,7 @@ def record_stats(msg, counted: list) -> str:
 
 
 def video_button() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[InlineKeyboardButton("🎬 Видео с разметкой", callback_data="vid")]])
+    return InlineKeyboardMarkup([[InlineKeyboardButton(tr("btn_video"), callback_data="vid")]])
 
 
 async def _process(video_msg, forced: str | None, want_video: bool):
@@ -417,20 +392,20 @@ def _too_big(media) -> bool:
     return bool(media.file_size and media.file_size > MAX_BYTES)
 
 
-TOO_BIG = ("Файл больше 20 МБ, Telegram не даёт боту его скачать. "
-           "Отправьте ролик покороче или в меньшем качестве.")
+def too_big_text() -> str:
+    return tr("too_big")
 
 
 async def analyze_video(video_msg, forced: str | None) -> None:
     media = _media(video_msg)
     if _too_big(media):
-        await video_msg.reply_text(TOO_BIG)
+        await video_msg.reply_text(too_big_text())
         return
     seen = STATS.video_seen(video_keys(video_msg)) if video_msg.from_user else None
     if seen is not None:  # то же видео уже засчитано: не разбираем и не принимаем
         await video_msg.reply_text(duplicate_text(seen))
         return
-    status = await video_msg.reply_text("Анализирую видео, это займёт несколько секунд…")
+    status = await video_msg.reply_text(tr("analyzing"))
     path = out = None
     try:
         results, path, out = await _process(video_msg, forced, False)
@@ -442,14 +417,14 @@ async def analyze_video(video_msg, forced: str | None) -> None:
         HEALTH["videos"] += 1
     except VideoError as e:
         HEALTH["failed"] += 1
-        await video_msg.reply_text(str(e))
+        await video_msg.reply_text(i18n.dyn(str(e)))
     except BadRequest as e:
-        await video_msg.reply_text(f"Не получилось скачать видео: {e}")
+        await video_msg.reply_text(tr("dl_fail", e=e))
     except Exception:  # noqa: BLE001
         log.exception("Ошибка обработки видео")
         HEALTH["failed"] += 1
         HEALTH["last_error"] = f"{time.strftime('%H:%M')} ошибка обработки видео"
-        await video_msg.reply_text("Что-то пошло не так при обработке видео. Попробуйте ещё раз.")
+        await video_msg.reply_text(tr("proc_fail"))
     finally:
         global LAST_ACTIVITY
         LAST_ACTIVITY = time.time()
@@ -463,19 +438,19 @@ async def analyze_video(video_msg, forced: str | None) -> None:
 async def send_marked_video(video_msg, forced: str | None) -> None:
     """Ролик с разметкой повторов: только по запросу (кнопка или /video)."""
     if _too_big(_media(video_msg)):
-        await video_msg.reply_text(TOO_BIG)
+        await video_msg.reply_text(too_big_text())
         return
-    status = await video_msg.reply_text("Готовлю видео с разметкой…")
+    status = await video_msg.reply_text(tr("marking"))
     path = out = None
     try:
         _, path, out = await _process(video_msg, forced, True)
         with open(out, "rb") as fh:
-            await video_msg.reply_video(fh, caption="Разметка повторов", read_timeout=180, write_timeout=180)
+            await video_msg.reply_video(fh, caption=tr("marked_caption"), read_timeout=180, write_timeout=180)
     except VideoError as e:
         await video_msg.reply_text(str(e))
     except Exception:  # noqa: BLE001
         log.exception("Ошибка подготовки видео")
-        await video_msg.reply_text("Не получилось подготовить видео. Попробуйте ещё раз.")
+        await video_msg.reply_text(tr("mark_fail"))
     finally:
         _remove(path, out)
         try:
@@ -491,9 +466,9 @@ async def on_video_button(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
     orig = q.message.reply_to_message  # исходное видео: состояние хранить не нужно
     if _media(orig) is None:
-        await q.answer("Не вижу исходное видео. Отправьте его ещё раз.", show_alert=True)
+        await q.answer(tr("no_orig"), show_alert=True)
         return
-    await q.answer("Готовлю видео…")
+    await q.answer(tr("preparing"))
     try:
         await q.edit_message_reply_markup(reply_markup=None)  # чтобы не нажимали повторно
     except Exception:  # noqa: BLE001
@@ -507,7 +482,7 @@ async def cmd_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     orig = update.message.reply_to_message
     if _media(orig) is None:
-        await update.message.reply_text("Отправьте команду /video ответом на видео, для которого нужен ролик с разметкой.")
+        await update.message.reply_text(tr("video_hint"))
         return
     await send_marked_video(orig, exercise_from_caption(orig.caption))
 
@@ -526,6 +501,7 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
 def build_app(token: str, work_dir: Path, models_dir: Path, stats: Stats, cfg: dict) -> Application:
     global WORK, MODELS, ALLOWED, MODEL_VARIANT, STATS, SYNCER, busy
     WORK, MODELS = work_dir, models_dir
+    i18n.set_lang(cfg.get("language", "kk"))  # сообщения бота: казахский по умолчанию
     ALLOWED = {int(x) for x in cfg.get("allowed_user_ids", [])}
     MODEL_VARIANT = cfg.get("pose_model", "heavy")
     STATS = stats
@@ -544,12 +520,11 @@ def build_app(token: str, work_dir: Path, models_dir: Path, stats: Stats, cfg: d
             if (await bot.get_my_name()).name != BOT_NAME:
                 await bot.set_my_name(BOT_NAME)
             await bot.set_my_commands([
-                BotCommand("me", "моя статистика"), BotCommand("top", "рейтинг"),
-                BotCommand("goal", "дневная цель, например /goal 50"),
-                BotCommand("video", "видео с разметкой (ответом на видео)"),
-                BotCommand("status", "работает ли бот и на каком компьютере"),
-                BotCommand("mute", "выключить ежедневные итоги"), BotCommand("unmute", "включить ежедневные итоги"),
-                BotCommand("help", "как пользоваться")])
+                BotCommand("me", tr("cmd_me")), BotCommand("top", tr("cmd_top")),
+                BotCommand("goal", tr("cmd_goal")), BotCommand("video", tr("cmd_video")),
+                BotCommand("status", tr("cmd_status")),
+                BotCommand("mute", tr("cmd_mute")), BotCommand("unmute", tr("cmd_unmute")),
+                BotCommand("help", tr("cmd_help"))])
         except Exception as e:  # noqa: BLE001
             log.warning("Не удалось обновить имя или команды: %s", e)
         bcast = Broadcaster(stats, SYNCER, lambda chat, text: bot.send_message(chat, text),
