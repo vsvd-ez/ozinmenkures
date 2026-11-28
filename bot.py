@@ -375,7 +375,9 @@ def duplicate_text(first_ts: float) -> str:
 
 
 def record_stats(msg, counted: list) -> str:
-    uid, day = msg.from_user.id, STATS.today()
+    uid = msg.from_user.id
+    sent = getattr(msg, "date", None)  # день берём по времени отправки: видео, пришедшее после простоя, не «переезжает» на сегодня
+    day = STATS.today(sent.timestamp()) if sent else STATS.today()
     seen = STATS.video_seen(video_keys(msg))
     if seen is not None:  # страховка: другой компьютер мог засчитать это же видео только что
         return duplicate_text(seen)

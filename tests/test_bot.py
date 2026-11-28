@@ -208,6 +208,17 @@ async def kazakh_flow():
         i18n.set_lang("ru")
 
 
+async def offline_flow():
+    """Видео, присланное, пока бот был выключен, засчитывается в день отправки, а не в день обработки."""
+    from datetime import datetime, timedelta, timezone
+    st = setup()
+    old = fake_msg(uniq="late1")
+    old.date = datetime.now(timezone.utc) - timedelta(days=1)
+    bot.record_stats(old, [res("squat", 7)])
+    yesterday = st.today(old.date.timestamp())
+    assert st.day_totals(yesterday).get(1) == {"squat": 7} and not st.day_totals(st.today()).get(1)
+
+
 async def guide_flow():
     """/guide и /start присылают одну картинку на языке бота."""
     import i18n
@@ -261,4 +272,4 @@ async def post_init_scenario():
 
 
 if __name__ == "__main__":
-    test_format(); asyncio.run(scenario()); asyncio.run(video_flow()); asyncio.run(health_flow()); asyncio.run(kazakh_flow()); asyncio.run(guide_flow()); asyncio.run(update_flow()); asyncio.run(status_flow()); asyncio.run(post_init_scenario()); print("BOT OK")
+    test_format(); asyncio.run(scenario()); asyncio.run(video_flow()); asyncio.run(health_flow()); asyncio.run(kazakh_flow()); asyncio.run(offline_flow()); asyncio.run(guide_flow()); asyncio.run(update_flow()); asyncio.run(status_flow()); asyncio.run(post_init_scenario()); print("BOT OK")
