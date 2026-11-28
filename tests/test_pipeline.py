@@ -87,6 +87,26 @@ def frontal_pushup_data(elbow_angles, with_world=True):
     return VideoData(FPS, W, H, 1, lm, world if with_world else None)
 
 
+def test_select_person():
+    """В кадре двое: основной делает приседания, посторонний (меньше) проходит мимо и даже пересекается с ним."""
+    from analyzer import select_person
+    main = squat_data(make_curve([85, 90, 95])).landmarks
+    n = len(main)
+    frames = []
+    for i in range(n):
+        other = np.full((33, 3), np.nan, dtype=np.float32)
+        ox = 100 + i * (500 / n)  # идёт слева направо, проходит рядом с основным (x≈300)
+        for idx, dy in ((27, 0), (25, -50), (23, -100), (11, -150), (0, -175)):
+            other[i * 0 + idx] = (ox, 420 + dy * 0.7, 0.9)
+        cands = [(main[i], None), (other, None)] if i % 2 else [(other, None), (main[i], None)]  # порядок произвольный
+        frames.append(cands)
+    pick = select_person(frames)
+    right = sum(1 for i, k in enumerate(pick) if k is not None and np.array_equal(frames[i][k][0], main[i], equal_nan=True))
+    print("привязка к человеку: верных кадров", right, "из", n)
+    assert right >= n - 2, (right, n)
+    assert select_person([[(main[0], None)], [], [(main[1], None)]]) == [0, None, 0]
+
+
 def test_frontal():
     """Съёмка в лицо: без 3D бот ничего не считал бы, с 3D считает верно и узнаёт упражнение."""
     sq = make_curve([85, 90, 112, 80, 95])
@@ -231,6 +251,7 @@ def test_render(data, r):
 if __name__ == "__main__":
     d, r = test_squat_counts()
     test_frontal()
+    test_select_person()
     test_adaptive()
     test_pushup_counts()
     md, mr = test_auto_mixed()

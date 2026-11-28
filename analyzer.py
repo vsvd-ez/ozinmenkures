@@ -152,6 +152,56 @@ def _open(video_path: Path, max_seconds: int):
     return cap, fps
 
 
+def _box(lm: np.ndarray):
+    """Центр, высота и площадь рамки вокруг видимых точек позы (None, если точек мало)."""
+    ok = (lm[:, 2] >= 0.3) & np.isfinite(lm[:, 0]) & np.isfinite(lm[:, 1])
+    if ok.sum() < 4:
+        return None
+    xs, ys = lm[ok, 0], lm[ok, 1]
+    h, w = max(float(ys.max() - ys.min()), 1.0), max(float(xs.max() - xs.min()), 1.0)
+    return (float(xs.min() + xs.max()) / 2, float(ys.min() + ys.max()) / 2, h, w * h)
+
+
+def select_person(frames: list, max_gap: int = 150) -> list:
+    """Привязка к одному человеку. frames[i] = список поз-кандидатов кадра i (в произвольном порядке).
+    Позы связываются в «дорожки» по близости к положению на прошлых кадрах; берётся дорожка с наибольшей
+    суммарной площадью (самый крупный и долго находящийся в кадре человек). Возвращает номер кандидата
+    для каждого кадра или None. Скелет не перескакивает на проходящего мимо человека."""
+    if max((len(c) for c in frames), default=0) <= 1:
+        return [0 if c else None for c in frames]  # человек один: привязка не нужна
+    tracks: list = []
+    for i, cands in enumerate(frames):
+        boxes = [_box(c[0]) for c in cands]
+        pairs = []
+        for ti, t in enumerate(tracks):
+            if i - t["last"] > max_gap:
+                continue
+            for ci, b in enumerate(boxes):
+                if b is None:
+                    continue
+                d = float(np.hypot(b[0] - t["cx"], b[1] - t["cy"]))
+                if d <= max(t["h"], b[2]):
+                    pairs.append((d, ti, ci))
+        pairs.sort()
+        taken_t, taken_c = set(), set()
+        for _d, ti, ci in pairs:
+            if ti in taken_t or ci in taken_c:
+                continue
+            taken_t.add(ti)
+            taken_c.add(ci)
+            t, b = tracks[ti], boxes[ci]
+            t.update(cx=b[0], cy=b[1], h=b[2], last=i)
+            t["pick"][i] = ci
+            t["area"] += b[3]
+        for ci, b in enumerate(boxes):
+            if b is not None and ci not in taken_c:
+                tracks.append({"cx": b[0], "cy": b[1], "h": b[2], "last": i, "pick": {i: ci}, "area": b[3]})
+    if not tracks:
+        return [None] * len(frames)
+    best = max(tracks, key=lambda t: t["area"])
+    return [best["pick"].get(i) for i in range(len(frames))]
+
+
 def detect_landmarks(video_path: Path, model_path: Path, max_side: int = 960, max_seconds: Optional[int] = None,
                      progress: Optional[Callable[[float], None]] = None) -> VideoData:
     import mediapipe as mp
@@ -166,12 +216,12 @@ def detect_landmarks(video_path: Path, model_path: Path, max_side: int = 960, ma
     options = vision.PoseLandmarkerOptions(
         base_options=mp_python.BaseOptions(model_asset_buffer=Path(model_path).read_bytes()),
         running_mode=vision.RunningMode.VIDEO,
-        num_poses=1,
+        num_poses=3,  # видим нескольких людей, чтобы не перескакивать на постороннего
         min_pose_detection_confidence=0.3,
         min_pose_presence_confidence=0.3,
         min_tracking_confidence=0.3,
     )
-    rows, wrows, w, h = [], [], 0, 0
+    cands_all, w, h = [], 0, 0
     idx = 0
     with vision.PoseLandmarker.create_from_options(options) as landmarker:
         while True:
@@ -184,22 +234,27 @@ def detect_landmarks(video_path: Path, model_path: Path, max_side: int = 960, ma
                 rgb = np.ascontiguousarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
                 image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
                 res = landmarker.detect_for_video(image, int(len(rows) * 1000 / out_fps))
-                row = np.full((33, 3), np.nan, dtype=np.float32)
-                wrow = np.full((33, 4), np.nan, dtype=np.float32)
-                if res.pose_landmarks:
-                    for j, p in enumerate(res.pose_landmarks[0]):
+                cands = []
+                for k, pose in enumerate(res.pose_landmarks or []):
+                    row = np.full((33, 3), np.nan, dtype=np.float32)
+                    wrow = np.full((33, 4), np.nan, dtype=np.float32)
+                    for j, p in enumerate(pose):
                         row[j] = (p.x * w, p.y * h, p.visibility if p.visibility is not None else 0.0)
-                if getattr(res, "pose_world_landmarks", None):
-                    for j, p in enumerate(res.pose_world_landmarks[0]):
-                        wrow[j] = (p.x, p.y, p.z, p.visibility if p.visibility is not None else 0.0)
-                rows.append(row)
-                wrows.append(wrow)
+                    wl = getattr(res, "pose_world_landmarks", None)
+                    if wl and k < len(wl):
+                        for j, p in enumerate(wl[k]):
+                            wrow[j] = (p.x, p.y, p.z, p.visibility if p.visibility is not None else 0.0)
+                    cands.append((row, wrow))
+                cands_all.append(cands)
                 if progress and total:
                     progress(min(1.0, idx / total))
             idx += 1
     cap.release()
-    if not rows:
+    if not cands_all:
         raise VideoError("В видео не нашлось кадров.")
+    pick = select_person(cands_all)
+    rows = [c[k][0] if k is not None else np.full((33, 3), np.nan, dtype=np.float32) for c, k in zip(cands_all, pick)]
+    wrows = [c[k][1] if k is not None else np.full((33, 4), np.nan, dtype=np.float32) for c, k in zip(cands_all, pick)]
     world = np.stack(wrows)
     return VideoData(out_fps, w, h, stride, np.stack(rows), world if np.isfinite(world[:, :, 0]).any() else None)
 
