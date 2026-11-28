@@ -107,7 +107,7 @@ async def video_flow():
         assert not m.reply_video.called, "видео с разметкой не должно отправляться само"
         assert pv.call_args[0][2] is None, "ролик не должен даже рендериться"
         last = m.reply_text.call_args
-        assert last[0][0] == "3 Отжимания" and last[1]["reply_markup"] is not None
+        assert last[0][0] == "👤 Алибек\n3 Отжимания" and last[1]["reply_markup"] is not None
         assert st.total(1) == 3
         # то же видео второй раз: отклоняется сразу, без анализа
         calls = pv.call_count

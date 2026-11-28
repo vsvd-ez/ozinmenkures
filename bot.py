@@ -445,6 +445,7 @@ async def analyze_video(video_msg, forced: str | None) -> None:
         text = format_results(results)
         if counted and video_msg.from_user:
             record_stats(video_msg, counted)  # статистика копится молча: смотреть её можно через /me и /top
+            text = f"👤 {video_msg.from_user.full_name}\n{text}"  # чьи упражнения: имя автора видео
         await video_msg.reply_text(text, reply_markup=video_button() if counted else None)
         HEALTH["videos"] += 1
     except VideoError as e:
