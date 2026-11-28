@@ -224,35 +224,47 @@ def restart_app() -> None:
 # ---------------------------------------------------------------- обновление
 
 def update_check() -> tuple:
-    """Проверяет и скачивает обновление. Возвращает (текст для пользователя, функция применения или None)."""
+    """Проверяет и скачивает обновление. Возвращает (текст для пользователя, функция применения или None).
+    Ход работы виден в updater.STATUS (его показывает панель)."""
     import urllib.error
     import updater
     if not FROZEN:
         return "Обновление работает только в собранной программе (exe).", None
     cur = version()
+    updater.set_status("checking", "Проверяю обновления…")
     try:
         rel = updater.check(cur)
     except urllib.error.HTTPError as e:
-        if e.code == 404:
-            return ("Не могу проверить обновления: релиз не найден или репозиторий приватный. "
-                    "Сделайте репозиторий на GitHub публичным."), None
-        return f"Не удалось проверить обновления: ошибка GitHub {e.code}.", None
+        msg = ("Не могу проверить обновления: релиз не найден или репозиторий приватный. "
+               "Сделайте репозиторий на GitHub публичным.") if e.code == 404 else \
+            f"Не удалось проверить обновления: ошибка GitHub {e.code}."
+        updater.set_status("error", msg)
+        return msg, None
     except Exception as e:  # noqa: BLE001
-        return f"Не удалось проверить обновления: {e}", None
+        msg = f"Не удалось проверить обновления (нет связи с GitHub?): {e}"
+        updater.set_status("error", msg)
+        return msg, None
     if rel is None:
-        return f"Установлена последняя версия (сборка {cur}).", None
+        msg = f"Установлена последняя версия (сборка {cur})."
+        updater.set_status("uptodate", msg)
+        return msg, None
     if not updater.LOCK.acquire(blocking=False):
         return f"Версия {rel.build} уже скачивается, подождите минуту.", None
     try:
+        updater.set_status("downloading", f"Скачиваю сборку {rel.build}…", 0.0)
         new = updater.prepare(DATA_DIR / "update", rel)
     except Exception as e:  # noqa: BLE001
         log.exception("Обновление не установлено")
-        return f"Нашёл версию {rel.build}, но обновить не получилось: {e}", None
+        msg = f"Нашёл версию {rel.build}, но обновить не получилось: {e}"
+        updater.set_status("error", msg)
+        return msg, None
     finally:
         updater.LOCK.release()
+    updater.set_status("ready", f"Сборка {rel.build} скачана и проверена, перезапускаюсь")
 
     def apply() -> None:
         log.info("Применяю обновление %s -> %s", cur, rel.build)
+        updater.set_status("installing", f"Устанавливаю сборку {rel.build}…")
         updater.apply_swap(new, Path(sys.executable))
         os._exit(0)
 
@@ -311,14 +323,16 @@ def selftest() -> int:
         render(src, data, res, dst)  # запись видео + ffmpeg
         assert dst.exists() and dst.stat().st_size > 1000, "не получился выходной ролик"
         subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-version"], check=True, capture_output=True)
-        import bot, report, sync, updater  # noqa: F401  (проверяем, что все модули попали в exe)
+        import bot, coord, report, sync, ui, updater  # noqa: F401  (проверяем, что все модули попали в exe)
         from stats import Stats, decode, encode
         st = Stats(None, "selftest")
         st.add_reps("2026-01-01", 1, "squat", 3, 3)
         assert decode(encode(st.data))["counts"], "статистика не кодируется"
         import pystray
-        icon = pystray.Icon(RUN_VALUE, make_icon_image(), "test")  # значок собирается, окно не показываем
+        import ui
+        icon = pystray.Icon(RUN_VALUE, ui.make_icon("ok", 64), "test")  # значок собирается, окно не показываем
         assert icon is not None
+        import tkinter  # noqa: F401  (окна заставки и панели)
         out.write_text("OK", encoding="utf-8")
         return 0
     except Exception:  # noqa: BLE001
@@ -329,25 +343,69 @@ def selftest() -> int:
 
 # ---------------------------------------------------------------- значок в трее
 
-def make_icon_image(ok: bool = True):
-    from PIL import Image, ImageDraw
-    img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
-    d.ellipse((2, 2, 62, 62), fill=(30, 136, 229, 255))
-    d.rectangle((14, 29, 50, 35), fill="white")  # гриф гантели
-    d.rounded_rectangle((8, 18, 17, 46), radius=3, fill="white")
-    d.rounded_rectangle((47, 18, 56, 46), radius=3, fill="white")
-    d.ellipse((38, 38, 62, 62), fill=(46, 204, 64, 255) if ok else (229, 57, 53, 255), outline="white", width=3)  # зелёный = связь есть, красный = нет
-    return img
+def ui_state(cfg: dict) -> dict:
+    """Всё, что показывают панель, подсказка и цвет значка: одним словарём."""
+    import bot
+    import updater
+    h, co, up = bot.HEALTH, bot.COORD, updater.STATUS
+    online = h["online"]
+    role = co.role() if co else "start"
+    updating = up["state"] in ("checking", "downloading", "verifying", "installing")
+    state = ("update" if updating else "start" if online is None else "error" if online is False
+             else "standby" if role == "standby" else "ok")
+    working = bot.busy.locked()
+    headline = {"start": "Запускаюсь…", "error": "Нет связи с Telegram",
+                "standby": "Работает · в резерве", "update": "Обновляюсь…", "ok": "Работает · " + ("считаю видео" if working else "жду видео")}[state]
+    if updating:
+        headline = up["text"]
+    now = time.time()
+    stats = getattr(bot, "STATS", None)  # до запуска бота статистики ещё нет
+    hosts = stats.hosts() if stats else {}
+    rows = []
+    if online is False:
+        rows.append(("Связь", h["net_error"] or "нет ответа от Telegram", "#ff5c6c"))
+    elif online:
+        rows.append(("Связь", "есть" + (f", отклик {h['rtt'] * 1000:.0f} мс" if h["rtt"] is not None else ""), "#3ddc84"))
+    else:
+        rows.append(("Связь", "проверяю…", None))
+    if role == "standby":
+        ld = co.leader
+        who = hosts.get(ld.inst, (0, ld.inst, 0))[1] if ld else "другой компьютер"
+        rows.append(("Роль", f"резерв, видео считает {who}", None))
+    else:
+        rows.append(("Роль", {"leader": "лидер: получаю и считаю видео", "solo": "одиночный режим"}.get(role, "определяется…"), None))
+    rows.append(("Видео обработано", f"{h['videos']}" + (f"  (ошибок: {h['failed']})" if h["failed"] else ""), None))
+    if h["last_update"]:
+        rows.append(("Последнее сообщение", bot.ago(h["last_update"], now), None))
+    if stats and len(hosts) > 1:
+        alive = sum(1 for k, v in hosts.items() if k == stats.inst or now - v[0] < bot.HEARTBEAT_EVERY * 2.5)
+        rows.append(("Компьютеры", f"{len(hosts)}, на связи {alive}", None))
+    rows.append(("Работает", bot.duration(now - h["started"]), None))
+    if h["last_error"]:
+        rows.append(("Последняя ошибка", h["last_error"], "#ffb020"))
+    v = version()
+    ucol = {"error": "#ff5c6c", "uptodate": "#3ddc84", "ready": "#3ddc84"}.get(up["state"], "#ffb020" if updating else "#f2f5ff")
+    return {"state": state, "headline": headline, "rows": rows, "autostart": bool(cfg.get("autostart")),
+            "build_text": (f"сборка {v}" if v else "из исходников") + f" · {bot.HOST}",
+            "update_text": up["text"], "update_color": ucol, "update_progress": up["progress"],
+            "videos": h["videos"]}
 
 
 def run_with_tray(cfg: dict) -> None:
     """Бот работает в фоновом потоке, а в главном потоке живёт значок возле часов."""
     import pystray
 
-    def bg(fn: Callable) -> Callable:
-        """Меню не должно зависать, пока открыто окно или идёт скачивание."""
-        return lambda icon, item: threading.Thread(target=fn, daemon=True).start()
+    import ui
+    import updater
+
+    icons = {}
+
+    def icon_for(state: str):
+        if state not in icons:
+            icons[state] = ui.make_icon(state, 64)
+        return icons[state]
+
+    state_fn = lambda: ui_state(cfg)  # noqa: E731
 
     def open_log() -> None:
         if os.name == "nt":
@@ -359,51 +417,64 @@ def run_with_tray(cfg: dict) -> None:
         set_autostart(cfg["autostart"])
 
     def check_updates() -> None:
+        win.show_panel()  # ход обновления виден в панели
         msg, apply = update_check()
-        info(msg)
         if apply:
+            time.sleep(2)  # дать увидеть «скачано и проверено»
             apply()
 
     def paste_token() -> None:
         tok = clipboard_token()
         if not tok:
             info("В буфере обмена нет токена бота.\nСкопируйте его из @BotFather (длинная строка вида "
-                 "123456789:AAH...) и выберите этот пункт ещё раз.")
+                 "123456789:AAH...) и нажмите кнопку ещё раз.")
             return
         if yes_no("Заменить токен бота на тот, что в буфере обмена?\nПрограмма перезапустится."):
             cfg["token"] = tok
             save_config(cfg)
             restart_app()
 
-    v = version()
+    def quit_app() -> None:
+        icon.stop()
+        os._exit(0)
+
+    win = ui.UI(state_fn, {"update": check_updates, "token": paste_token, "autostart": toggle_autostart,
+                           "log": open_log, "exit": quit_app})
+    win.show_splash("Запускаюсь…")
+
     menu = pystray.Menu(
-        pystray.MenuItem(lambda item: "Ozinmen Kures: бот работает" if __import__("bot").HEALTH["online"] is not False else "Ozinmen Kures: НЕТ связи с Telegram", None, enabled=False),
-        pystray.MenuItem(f"Версия: сборка {v}" if v else "Версия: из исходников", None, enabled=False),
-        pystray.MenuItem("Запускать вместе с Windows", bg(toggle_autostart), checked=lambda item: bool(cfg.get("autostart"))),
-        pystray.MenuItem("Проверить обновления", bg(check_updates)),
-        pystray.MenuItem("Вставить токен из буфера обмена", bg(paste_token)),
-        pystray.MenuItem("Открыть журнал", bg(open_log)),
-        pystray.MenuItem("Выход (остановить бота)", lambda icon, item: icon.stop()),
+        pystray.MenuItem("Открыть панель", lambda icon, item: win.show_panel(), default=True),
+        pystray.MenuItem("Проверить обновления", lambda icon, item: threading.Thread(target=check_updates, daemon=True).start()),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Выход (остановить бота)", lambda icon, item: quit_app()),
     )
-    icon = pystray.Icon(RUN_VALUE, make_icon_image(), "Ozinmen Kures: бот работает", menu)
+    icon = pystray.Icon(RUN_VALUE, icon_for("start"), "Ozinmen Kures: запускаюсь…", menu)
 
     def worker() -> None:
         run_forever(cfg, in_thread=True)
         os._exit(0)  # бот завершился сам (например, неверный токен): убираем и значок
 
     def watch() -> None:
-        """Значок и подсказка отражают состояние: зелёный = связь с Telegram есть, красный = нет."""
+        """Цвет значка и подсказка отражают состояние; заставка закрывается, когда бот подключился."""
         import bot as botmod
-        last = None
+        last, started, splash_open = None, time.time(), True
         while True:
-            time.sleep(15)
-            online = botmod.HEALTH["online"]
-            if online is None or online == last:
-                continue
-            last = online
+            time.sleep(2)
             try:
-                icon.icon = make_icon_image(bool(online))
-                icon.title = "Ozinmen Kures: бот работает" if online else "Ozinmen Kures: НЕТ связи с Telegram"
+                s = state_fn()
+                if s["state"] != last:
+                    last = s["state"]
+                    icon.icon = icon_for(last)
+                icon.title = f"Ozinmen Kures: {s['headline']} · видео {s['videos']}"[:127]
+                if splash_open:
+                    online = botmod.HEALTH["online"]
+                    if online is not None or time.time() - started > 30:
+                        win.splash_text("Готово, бот работает" if online else "Нет связи, продолжаю подключаться")
+                        time.sleep(1.0)
+                        win.close_splash()
+                        splash_open = False
+                    elif time.time() - started > 3:
+                        win.splash_text("Подключаюсь к Telegram…")
             except Exception:  # noqa: BLE001
                 log.exception("Не удалось обновить значок")
 
@@ -419,7 +490,6 @@ def run_with_tray(cfg: dict) -> None:
 
 def run_forever(cfg: dict, in_thread: bool = False) -> None:
     import asyncio
-    from telegram import Update
     from telegram.error import InvalidToken
 
     import bot
@@ -438,8 +508,7 @@ def run_forever(cfg: dict, in_thread: bool = False) -> None:
         try:
             app = bot.build_app(token, DATA_DIR / "work", models, stats, cfg)
             log.info("Бот запущен, сборка %s", version())
-            app.run_polling(bootstrap_retries=-1, close_loop=False, allowed_updates=Update.ALL_TYPES,
-                            **({"stop_signals": None} if in_thread else {}))
+            loop.run_until_complete(bot.serve(app, cfg["instance_id"]))
             return
         except InvalidToken:
             log.error("Неверный токен")

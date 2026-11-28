@@ -40,6 +40,18 @@ jobs:
           python tests/test_stats.py
           python tests/test_bot.py
           python tests/test_updater.py
+          python tests/test_coord.py
+
+      - name: UI check and screenshots (splash and panel)
+        continue-on-error: true
+        run: python tests/test_ui.py
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ui-shots
+          path: shots/
+          if-no-files-found: ignore
 
       - name: Write build number (the updater compares it with the latest release)
         shell: pwsh

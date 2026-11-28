@@ -15,6 +15,7 @@ from datetime import timedelta
 from typing import Awaitable, Callable, Optional, Protocol
 
 import report
+import coord
 from stats import Stats, decode, encode
 
 log = logging.getLogger("sync")
@@ -91,7 +92,7 @@ class Syncer:
             log.info("Найдено хранилище статистики: %s", m.group(1))
 
     async def publish_pointer(self) -> None:
-        await self.bot.set_my_short_description(SHORT_DESC.format(tag=f"#db{self.chat_id}"))
+        await coord.update_description(self.bot, db=self.chat_id)  # метку лидера в описании не стираем
 
     # --- обмен
     async def sync(self) -> str:

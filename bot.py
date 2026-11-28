@@ -17,6 +17,7 @@ from telegram.error import BadRequest, Conflict
 from telegram.ext import (Application, ApplicationBuilder, CallbackQueryHandler, CommandHandler, ContextTypes,
                           MessageHandler, filters)
 
+import coord
 import report
 from analyzer import Result, VideoError, ensure_model, process_video
 from stats import Stats
@@ -39,7 +40,8 @@ BUILD = 0  # номер сборки, задаётся из main
 HOST = socket.gethostname()
 HEARTBEAT_EVERY = 1800  # раз в полчаса отмечаемся в общей статистике (другие компьютеры видят, что мы живы)
 HEALTH = {"started": time.time(), "online": None, "last_ok": 0.0, "last_update": 0.0, "last_error": None,
-          "videos": 0, "failed": 0, "net_error": None, "fails": 0}
+          "videos": 0, "failed": 0, "net_error": None, "fails": 0, "rtt": None}
+COORD: coord.Coordinator | None = None
 busy: asyncio.Semaphore = asyncio.Semaphore(1)
 
 HELP = (
@@ -104,38 +106,13 @@ def shooting_hints(results: list) -> list:
 
 
 def format_results(results: list) -> str:
-    """Главное: «Отжимание: 10 / Приседание: 20», затем замечания по технике."""
+    """Только счёт: «12 Приседаний» и «10 Отжиманий», каждое с новой строки."""
     counted = [r for r in results if r.total > 0]
     if not counted:
-        best = max(results, key=lambda r: r.frames_share)
-        txt = "Повторов не засчитано.\n\n"
-        if best.angle_min is not None:
-            txt += (f"Угол сустава в видео менялся от {best.angle_min:.0f}° до {best.angle_max:.0f}° "
-                    f"(для «{best.exercise.title.lower()}» нужно примерно от {best.exercise.up_thr:.0f}° вверху "
-                    f"до {best.exercise.down_thr:.0f}° и меньше внизу). ")
-        hints = shooting_hints(results)
-        txt += "\n\n".join(hints) if hints else (
-            "Проверьте, что тело видно целиком, камера стоит сбоку, а упражнение выполняется "
-            "с полным разгибанием в верхней точке.")
-        return txt
-    lines = [f"{report.EX_ONE[r.exercise.key]}: {'≈' if r.approx else ''}{r.total}" for r in counted]
-    notes = []
-    for r in counted:
-        t = report.EX_ONE[r.exercise.key]
-        if r.approx:
-            notes.append(f"ℹ️ {t}: тело видно не целиком, поэтому считал по движению. Счёт приблизительный, "
-                         "технику не проверял. Если я ошибся с упражнением, подпишите видео «отжимания» или «приседания».")
-            continue
-        if r.partial:
-            nums = ", ".join(str(x.number) for x in r.partial)
-            notes.append(f"⚠️ {t}: неполная амплитуда, повторы № {nums}")
-        if r.exercise.check_body and r.body_bad:
-            nums = ", ".join(str(x.number) for x in r.body_bad)
-            notes.append(f"⚠️ {t}: тело не по прямой, повторы № {nums}")
-        if r.detected_ratio < 0.7 and r.frames_share > 0.5:
-            notes.append(f"ℹ️ {t}: тело было хорошо видно не во всех кадрах, результат может быть неточным")
-    notes += shooting_hints(results)
-    return "\n".join(lines + ([""] + notes if notes else []))
+        return "Повторов не засчитано. Снимите сбоку, чтобы тело было видно целиком."
+    order = {"pushup": 0, "squat": 1}
+    return "\n".join(f"{r.total} {report.plural(r.total, report.EX_FORMS[r.exercise.key])}"
+                     for r in sorted(counted, key=lambda r: order[r.exercise.key]))
 
 
 # ---------------------------------------------------------------- служебное
@@ -275,8 +252,16 @@ def status_text(now: float | None = None) -> str:
     if online is False and h["last_ok"]:
         lines.append(f"Связь с Telegram пропала, последний ответ {ago(h['last_ok'], now)}."
                      + (f" Причина: {h['net_error']}" if h.get("net_error") else ""))
-    busy_now = busy.locked()
-    lines.append("Сейчас: " + ("анализирует видео" if busy_now else "свободен"))
+    role = COORD.role() if COORD else "solo"
+    if role == "standby":
+        ld = COORD.leader
+        who = STATS.hosts().get(ld.inst, (0, ld.inst, 0))[1] if ld else "другой компьютер"
+        lines.append(f"Роль: резерв. Сообщения получает и видео считает {who}; я подхвачу работу, если он пропадёт.")
+    else:
+        lines.append("Роль: " + ("лидер, получаю сообщения и считаю видео" if role == "leader" else "одиночный режим"))
+    if h["rtt"] is not None:
+        lines.append(f"Отклик Telegram: {h['rtt'] * 1000:.0f} мс")
+    lines.append("Сейчас: " + ("анализирует видео" if busy.locked() else "свободен"))
     lines.append(f"Видео с запуска: принято {h['videos']}, с ошибкой {h['failed']}"
                  + (f". Последнее сообщение: {ago(h['last_update'], now)}" if h["last_update"] else ""))
     if h["last_error"]:
@@ -310,7 +295,10 @@ async def health_loop(bot) -> None:
     await asyncio.sleep(5)
     while True:
         try:
+            t0 = time.time()
             await asyncio.wait_for(bot.get_me(), 50)
+            rtt = time.time() - t0
+            HEALTH["rtt"] = rtt if HEALTH["rtt"] is None else 0.7 * HEALTH["rtt"] + 0.3 * rtt
             if HEALTH["online"] is False:
                 log.info("Связь с Telegram восстановилась")
             HEALTH.update(online=True, last_ok=time.time(), fails=0, net_error=None)
@@ -446,11 +434,11 @@ async def analyze_video(video_msg, forced: str | None) -> None:
     path = out = None
     try:
         results, path, out = await _process(video_msg, forced, False)
-        text = format_results(results)
         counted = [r for r in results if r.total > 0]
+        text = format_results(results)
         if counted and video_msg.from_user:
-            text += "\n\n" + record_stats(video_msg, counted)
-        await video_msg.reply_text(text, reply_markup=video_button())
+            record_stats(video_msg, counted)  # статистика копится молча: смотреть её можно через /me и /top
+        await video_msg.reply_text(text, reply_markup=video_button() if counted else None)
         HEALTH["videos"] += 1
     except VideoError as e:
         HEALTH["failed"] += 1
@@ -573,9 +561,19 @@ def build_app(token: str, work_dir: Path, models_dir: Path, stats: Stats, cfg: d
         for t in app.bot_data.get("tasks", []):
             t.cancel()
 
+    from telegram.request import HTTPXRequest
+
+    def make_request(pool: int, read: float) -> HTTPXRequest:
+        kw = {}
+        if cfg.get("ipv4_only", True):  # частые обрывы из-за неработающего IPv6: ходим по IPv4
+            import httpx
+            kw["httpx_kwargs"] = {"transport": httpx.AsyncHTTPTransport(local_address="0.0.0.0", retries=3)}
+        return HTTPXRequest(connection_pool_size=pool, read_timeout=read, write_timeout=120, connect_timeout=30,
+                            pool_timeout=30, **kw)
+
     app = (ApplicationBuilder().token(token)
            .concurrent_updates(True)
-           .read_timeout(60).write_timeout(120).connect_timeout(30)
+           .request(make_request(16, 60)).get_updates_request(make_request(2, 60))
            .post_init(post_init).post_shutdown(post_shutdown)
            .build())
     app.add_handler(MessageHandler(filters.ALL, register, block=False), group=-1)
@@ -594,3 +592,27 @@ def build_app(token: str, work_dir: Path, models_dir: Path, stats: Stats, cfg: d
     app.add_handler(MessageHandler(filters.VIDEO | filters.Document.VIDEO, on_video))
     app.add_error_handler(on_error)
     return app
+
+
+async def serve(app: Application, inst: str) -> None:
+    """Запускает бота и отдаёт получение сообщений лидеру (см. coord.py)."""
+    global COORD
+    await app.initialize()
+    await app.start()
+    updater = app.updater
+
+    async def start() -> None:
+        await updater.start_polling(allowed_updates=Update.ALL_TYPES, timeout=30, bootstrap_retries=-1)
+
+    async def stop() -> None:
+        if updater.running:
+            await updater.stop()
+
+    COORD = coord.Coordinator(app.bot, inst, HEALTH, start, stop)
+    try:
+        await COORD.run()
+    finally:
+        await COORD.release()
+        await stop()
+        await app.stop()
+        await app.shutdown()

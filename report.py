@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from stats import DAY_FMT, LEVELS, MILESTONES, Stats, level_of
 
 EX_ONE = {"pushup": "Отжимание", "squat": "Приседание"}
+EX_FORMS = {"pushup": ("Отжимание", "Отжимания", "Отжиманий"), "squat": ("Приседание", "Приседания", "Приседаний")}
 EX_MANY = {"pushup": "отжиманий", "squat": "приседаний"}
 MEDALS = ["🥇", "🥈", "🥉"]
 MONTHS = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября",

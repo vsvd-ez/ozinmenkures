@@ -36,27 +36,16 @@ def setup():
     return st
 
 
-def test_hints():
-    z = res("squat", 0); z.diag = {"legs_visible": 0.05, "frontal_ratio": 0.9}
-    txt = bot.format_results([z])
-    print(txt)
-    assert "Ноги видны только в 5%" in txt and "снимали спереди" in txt
-
-
-def test_approx():
-    r = res("squat", 4); r.approx = True; r.diag = {"legs_visible": 0.0, "frontal_ratio": None}
-    txt = bot.format_results([res("pushup", 0), r])
-    print(txt)
-    assert txt.startswith("Приседание: ≈4") and "считал по движению" in txt and "Ноги видны только" not in txt
-
-
 def test_format():
-    txt = bot.format_results([res("pushup", 10), res("squat", 20, partial=(2, 5))])
-    print(txt)
-    assert txt.startswith("Отжимание: 10\nПриседание: 20"), txt
-    assert "Приседание: неполная амплитуда, повторы № 2, 5" in txt
-    zero = res("squat", 0); zero.angle_min, zero.angle_max = 120.0, 170.0
-    assert "Повторов не засчитано" in bot.format_results([res("pushup", 0), zero])
+    assert bot.format_results([res("pushup", 10), res("squat", 12)]) == "10 Отжиманий\n12 Приседаний"
+    assert bot.format_results([res("pushup", 0), res("squat", 21)]) == "21 Приседание"
+    assert bot.format_results([res("pushup", 3), res("squat", 0)]) == "3 Отжимания"
+    assert bot.format_results([res("pushup", 11)]) == "11 Отжиманий"
+    r = res("squat", 4); r.approx = True
+    assert bot.format_results([res("pushup", 0), r]) == "4 Приседания"  # без пояснений и значков
+    zero = res("squat", 0)
+    txt = bot.format_results([res("pushup", 0), zero])
+    assert "Повторов не засчитано" in txt and len(txt.splitlines()) == 1
 
 
 async def scenario():
@@ -114,7 +103,7 @@ async def video_flow():
         assert not m.reply_video.called, "видео с разметкой не должно отправляться само"
         assert pv.call_args[0][2] is None, "ролик не должен даже рендериться"
         last = m.reply_text.call_args
-        assert "Отжимание: 3" in last[0][0] and last[1]["reply_markup"] is not None
+        assert last[0][0] == "3 Отжимания" and last[1]["reply_markup"] is not None
         assert st.total(1) == 3
         # то же видео второй раз: отклоняется сразу, без анализа
         calls = pv.call_count
@@ -228,4 +217,4 @@ async def post_init_scenario():
 
 
 if __name__ == "__main__":
-    test_format(); test_hints(); test_approx(); asyncio.run(scenario()); asyncio.run(video_flow()); asyncio.run(health_flow()); asyncio.run(update_flow()); asyncio.run(status_flow()); asyncio.run(post_init_scenario()); print("BOT OK")
+    test_format(); asyncio.run(scenario()); asyncio.run(video_flow()); asyncio.run(health_flow()); asyncio.run(update_flow()); asyncio.run(status_flow()); asyncio.run(post_init_scenario()); print("BOT OK")

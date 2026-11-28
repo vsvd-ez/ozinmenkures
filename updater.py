@@ -75,6 +75,8 @@ def download(rel: Release, dest: Path, opener=urllib.request.urlopen, chunk: int
                 break
             f.write(buf)
             got += len(buf)
+            if rel.size:
+                set_status("downloading", f"Скачиваю обновление: {got * 100 // rel.size}%", got / rel.size)
     if got != rel.size:
         part.unlink(missing_ok=True)
         raise RuntimeError(f"скачано {got} байт вместо {rel.size}")
@@ -94,6 +96,15 @@ def replace_retry(src: Path, dst: Path, tries: int = 90, pause: float = 1.0) -> 
             time.sleep(pause)
 
 
+STATUS = {"state": "idle", "text": "Обновления ещё не проверялись", "progress": None, "checked": 0.0}
+
+
+def set_status(state: str, text: str, progress=None) -> None:
+    STATUS.update(state=state, text=text, progress=progress)
+    if state in ("uptodate", "error", "ready"):
+        STATUS["checked"] = time.time()
+
+
 LOCK = threading.Lock()  # одно обновление за раз: фоновая проверка и ручная не должны писать в один файл
 
 
@@ -111,6 +122,8 @@ def verify(new_exe: Path, timeout: float = 300) -> bool:
 def prepare(update_dir: Path, rel: Release, do_verify: bool = True) -> Path:
     """Скачивает и проверяет новую версию. Возвращает путь к готовому файлу."""
     new = download(rel, update_dir / NEW_NAME)
+    if do_verify:
+        set_status("verifying", "Проверяю скачанную версию…", None)
     if do_verify and not verify(new):
         new.unlink(missing_ok=True)
         raise RuntimeError("новая версия не прошла самопроверку, остаюсь на текущей")

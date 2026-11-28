@@ -345,6 +345,32 @@ def adaptive_cfg(angles: np.ndarray, cfg: ExerciseConfig) -> Optional[ExerciseCo
                    up_thr=min(cfg.up_thr, lo + 0.7 * (hi - lo)))
 
 
+def _cycle_reps(angles: np.ndarray, body: Optional[np.ndarray], cfg: ExerciseConfig, fps: float) -> list:
+    """Третий, независимый способ: циклы «разогнулся, согнулся, разогнулся» по самому сигналу угла."""
+    frames = count_cycles(-angles, 35.0, fps)
+    reps, prev = [], 0
+    for i, f in enumerate(frames):
+        seg = angles[prev:f + 1]
+        mn = float(np.nanmin(seg)) if np.any(~np.isnan(seg)) else float("nan")
+        bmin = None if body is None else body[prev:f + 1]
+        body_ok = (not cfg.check_body) or bmin is None or not np.any(~np.isnan(bmin)) or float(np.nanmin(bmin)) >= cfg.body_thr
+        reps.append(Rep(i + 1, int(f), mn, bool(mn <= cfg.full_thr), bool(body_ok)))
+        prev = f
+    return reps
+
+
+def consensus_reps(angles: np.ndarray, body: Optional[np.ndarray], cfg: ExerciseConfig, fps: float) -> list:
+    """Три способа счёта (фиксированные пороги, пороги под видео, циклы сигнала). Берём медиану:
+    один сбойный способ не портит итог, а нужное число совпадает хотя бы у двух."""
+    fixed = _count(angles, body, cfg).reps
+    adapt_cfg = adaptive_cfg(angles, cfg)
+    adaptive = _count(angles, body, adapt_cfg).reps if adapt_cfg is not None else fixed
+    cycles = _cycle_reps(angles, body, cfg, fps)
+    cands = [fixed, adaptive, cycles]
+    mid = sorted(len(c) for c in cands)[1]
+    return next(c for c in cands if len(c) == mid)
+
+
 def analyze(data: VideoData, cfg: ExerciseConfig, mask: Optional[np.ndarray] = None,
             side: Optional[str] = None) -> Result:
     side = side or pick_side(data)
@@ -359,15 +385,10 @@ def analyze(data: VideoData, cfg: ExerciseConfig, mask: Optional[np.ndarray] = N
         if body is not None:
             body = np.where(mask, body, np.nan)
 
-    counter = _count(angles, body, cfg)
-    adapt = adaptive_cfg(angles, cfg)  # у каждого своя амплитуда и свой ракурс камеры
-    if adapt is not None:
-        alt = _count(angles, body, adapt)
-        if len(alt.reps) > len(counter.reps):
-            counter = alt
+    reps = consensus_reps(angles, body, cfg, data.fps)
 
     valid = ~np.isnan(angles)
-    res = Result(cfg, side, counter.reps, detected_ratio=float(valid.mean()))
+    res = Result(cfg, side, reps, detected_ratio=float(valid.mean()))
     res.frames_share = 1.0 if mask is None else float(np.mean(mask))
     res.joint_share = float(valid.sum() / max(1, (mask.sum() if mask is not None else len(valid))))
     if valid.any():
