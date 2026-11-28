@@ -5,3 +5,4 @@ python-telegram-bot>=21
 imageio-ffmpeg
 pystray
 pillow
+onnxruntime

@@ -190,8 +190,8 @@ class Splash:
 
 
 class Panel:
-    W, H = 420, 600
-    BTN = [("update", "Проверить обновления"), ("token", "Вставить токен"),
+    W, H = 420, 660
+    BTN = [("model", "Модель"), ("update", "Проверить обновления"), ("token", "Вставить токен"),
            ("autostart", "Автозапуск"), ("log", "Открыть журнал"),
            ("hide", "Скрыть"), ("exit", "Выход")]
 
@@ -322,13 +322,19 @@ class Panel:
                 rrect(c, 28, y, 28 + (self.W - 56) * min(1.0, p), y + 8, 4, fill=WARN, outline="", tags="dyn")
         # кнопки внизу
         bw, bh, gap = (self.W - 24 * 2 - 12) // 2, 40, 12
-        top = self.H - 24 - 3 * bh - 2 * gap
-        for i, (name, label) in enumerate(self.BTN):
+        top = self.H - 24 - 4 * bh - 3 * gap
+        pos = 0
+        for name, label in self.BTN:
             if name == "autostart":
                 label = "Автозапуск: " + ("вкл" if s["autostart"] else "выкл")
-            x1 = 24 + (i % 2) * (bw + gap)
-            y1 = top + (i // 2) * (bh + gap)
+            if name == "model":  # кнопка выбора движка распознавания — на всю ширину
+                self.button(name, "Модель: " + s.get("model", "—") + "  ›", 24, top, self.W - 24, top + bh)
+                pos = 2
+                continue
+            x1 = 24 + (pos % 2) * (bw + gap)
+            y1 = top + (1 + pos // 2 - 1) * (bh + gap)
             self.button(name, label, x1, y1, x1 + bw, y1 + bh, danger=(name == "exit"))
+            pos += 1
 
 
 class UI:

@@ -102,9 +102,30 @@ class Result:
 
 # ---------------------------------------------------------------- модель
 
+# Движки распознавания позы, которые можно выбирать в панели: ключ -> (название, файл модели)
+ENGINES = {
+    "heavy": ("MediaPipe Heavy (точная)", "pose_landmarker_heavy.task"),
+    "full": ("MediaPipe Full (быстрее)", "pose_landmarker_full.task"),
+    "yolo_s": ("YOLOv8-pose S (нескольких людей)", "yolov8s-pose.onnx"),
+    "yolo_n": ("YOLOv8-pose N (самая быстрая)", "yolov8n-pose.onnx"),
+}
+ENGINE_ORDER = ["heavy", "full", "yolo_s", "yolo_n"]
+ENGINE_ALIASES = {"mp_heavy": "heavy", "mp_full": "full", "yolo": "yolo_s"}
+
+
+def engine_name(variant: str) -> str:
+    return ENGINES.get(ENGINE_ALIASES.get(variant, variant), (variant,))[0]
+
+
 def ensure_model(models_dir: Path, variant: str = "full") -> Path:
-    """Скачивает модель позы при первом запуске (около 9 МБ для full)."""
+    """Находит модель позы. MediaPipe скачивается при первом запуске, YOLO (ONNX) лежит внутри exe."""
+    variant = ENGINE_ALIASES.get(variant, variant)
     models_dir.mkdir(parents=True, exist_ok=True)
+    if variant.startswith("yolo"):
+        p = models_dir / ENGINES[variant][1]
+        if p.exists() and p.stat().st_size > 1_000_000:
+            return p
+        variant = "heavy"  # модели YOLO нет: работаем на MediaPipe
     path = models_dir / f"pose_landmarker_{variant}.task"
     if path.exists() and path.stat().st_size > 1_000_000:
         return path
@@ -202,6 +223,16 @@ def select_person(frames: list, max_gap: int = 150) -> list:
     return [best["pick"].get(i) for i in range(len(frames))]
 
 
+def speed_profile(duration: float, max_side: int = 960) -> tuple:
+    """Длинные ролики считаем экономнее, чтобы загрузка не тянулась: меньше кадр и частота кадров.
+    Возвращает (макс. сторона кадра, целевая частота кадров анализа)."""
+    if duration > 180:
+        return min(max_side, 640), 20.0
+    if duration > 75:
+        return min(max_side, 720), 24.0
+    return max_side, 30.0
+
+
 def detect_landmarks(video_path: Path, model_path: Path, max_side: int = 960, max_seconds: Optional[int] = None,
                      progress: Optional[Callable[[float], None]] = None) -> VideoData:
     import mediapipe as mp
@@ -210,10 +241,16 @@ def detect_landmarks(video_path: Path, model_path: Path, max_side: int = 960, ma
 
     cap, src_fps = _open(video_path, MAX_SECONDS if max_seconds is None else max_seconds)
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-    stride = max(1, round(src_fps / 30))
+    dur = total / src_fps if total else 0
+    max_side, target_fps = speed_profile(dur, max_side)
+    stride = max(1, round(src_fps / target_fps))
     out_fps = src_fps / stride
+    yolo = None
+    if str(model_path).endswith(".onnx"):
+        from yolopose import YoloPose
+        yolo = YoloPose(Path(model_path))
 
-    options = vision.PoseLandmarkerOptions(
+    options = None if yolo else vision.PoseLandmarkerOptions(
         base_options=mp_python.BaseOptions(model_asset_buffer=Path(model_path).read_bytes()),
         running_mode=vision.RunningMode.VIDEO,
         num_poses=3,  # видим нескольких людей, чтобы не перескакивать на постороннего
@@ -223,7 +260,9 @@ def detect_landmarks(video_path: Path, model_path: Path, max_side: int = 960, ma
     )
     cands_all, w, h = [], 0, 0
     idx = 0
-    with vision.PoseLandmarker.create_from_options(options) as landmarker:
+    import contextlib
+    ctx = contextlib.nullcontext() if yolo else vision.PoseLandmarker.create_from_options(options)
+    with ctx as landmarker:
         while True:
             ok, frame = cap.read()
             if not ok:
@@ -231,11 +270,16 @@ def detect_landmarks(video_path: Path, model_path: Path, max_side: int = 960, ma
             if idx % stride == 0:
                 frame = _resize(frame, max_side)
                 h, w = frame.shape[:2]
-                rgb = np.ascontiguousarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-                image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-                res = landmarker.detect_for_video(image, int(len(rows) * 1000 / out_fps))
                 cands = []
-                for k, pose in enumerate(res.pose_landmarks or []):
+                if yolo:
+                    for row in yolo.detect(frame):
+                        cands.append((row, np.full((33, 4), np.nan, dtype=np.float32)))
+                    res = None
+                else:
+                    rgb = np.ascontiguousarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+                    image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+                    res = landmarker.detect_for_video(image, int(len(cands_all) * 1000 / out_fps))
+                for k, pose in enumerate((res.pose_landmarks or []) if res else []):
                     row = np.full((33, 3), np.nan, dtype=np.float32)
                     wrow = np.full((33, 4), np.nan, dtype=np.float32)
                     for j, p in enumerate(pose):
@@ -295,8 +339,12 @@ def _spread(x: np.ndarray) -> float:
     return float(np.percentile(v, 95) - np.percentile(v, 5)) if len(v) >= 15 else 0.0
 
 
-def smooth(x: np.ndarray, max_gap: int = 10, win: int = 5) -> np.ndarray:
-    """Заполняет короткие пропуски и сглаживает скользящим средним."""
+_WIN = [5]  # окно сглаживания в кадрах; для малой частоты кадров и быстрых повторов уже
+
+
+def smooth(x: np.ndarray, max_gap: int = 10, win: Optional[int] = None) -> np.ndarray:
+    """Заполняет короткие пропуски и сглаживает скользящим средним (win=окно в кадрах; для быстрых повторов небольшое)."""
+    win = win or _WIN[0]
     x = x.astype(float).copy()
     nan = np.isnan(x)
     if nan.all() or (~nan).sum() < 2:
@@ -473,6 +521,7 @@ def consensus_reps(angles: np.ndarray, body: Optional[np.ndarray], cfg: Exercise
 
 def analyze(data: VideoData, cfg: ExerciseConfig, mask: Optional[np.ndarray] = None,
             side: Optional[str] = None) -> Result:
+    _WIN[0] = 3 if data.fps < 26 else 5
     side = side or pick_side(data)
     j = LEFT if side == "left" else RIGHT
     a, b, c = (j[n] for n in cfg.joints)
@@ -573,7 +622,7 @@ def _motion_reps(data: VideoData, key: str, frame_mask: Optional[np.ndarray]) ->
         return []
     if frame_mask is not None:
         y = np.where(frame_mask, y, np.nan)
-    y = smooth(y, max_gap=10, win=5)
+    y = smooth(y, max_gap=10)
     scale = _scale_px(data)
     min_amp = 0.6 if key == "squat" else 0.35  # размах в долях ширины плеч
     need = max(min_amp * scale if scale else 0.0, 0.05 * data.height)  # и не меньше 5% высоты кадра
@@ -609,6 +658,7 @@ def analyze_auto(data: VideoData, forced: Optional[str] = None) -> list:
     """Сам определяет упражнение по положению тела в каждом кадре.
     В одном видео могут быть и отжимания, и приседания: считаем каждое по своим кадрам.
     Если нужные суставы не видны (тело в кадре не целиком), считает по движению тела."""
+    _WIN[0] = 3 if data.fps < 26 else 5
     side = pick_side(data)
     orient = smooth(orientation_deg(data, side), max_gap=15, win=9)
     have_orient = float(np.mean(~np.isnan(orient))) >= 0.3

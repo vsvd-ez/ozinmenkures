@@ -34,6 +34,20 @@ jobs:
           Invoke-WebRequest -Uri "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_heavy/float16/latest/pose_landmarker_heavy.task" -OutFile "models/pose_landmarker_heavy.task"
           Get-ChildItem models | Select-Object Name, Length
 
+      - name: Build YOLOv8-pose ONNX models (second engine; only onnxruntime ships in the exe)
+        shell: pwsh
+        run: |
+          pip install ultralytics onnx --extra-index-url https://download.pytorch.org/whl/cpu
+          foreach ($m in "yolov8n-pose", "yolov8s-pose") {
+            Invoke-WebRequest -Uri "https://github.com/ultralytics/assets/releases/download/v8.3.0/$m.pt" -OutFile "$m.pt"
+            python -c "from ultralytics import YOLO; YOLO('$m.pt').export(format='onnx', imgsz=640, opset=12)"
+            Move-Item "$m.onnx" "models/$m.onnx" -Force
+          }
+          pip uninstall -y ultralytics ultralytics-thop torch torchvision
+          pip install --force-reinstall --no-deps -r requirements.txt
+          pip install -r requirements.txt
+          Get-ChildItem models | Select-Object Name, Length
+
       - name: Unit tests (skeleton, statistics, sync)
         run: |
           python tests/test_pipeline.py
@@ -81,6 +95,8 @@ jobs:
           --add-data "version.txt;."
           --add-data "assets;assets"
           --collect-all mediapipe
+          --collect-all onnxruntime
+          --hidden-import yolopose
           --collect-all imageio_ffmpeg
           --collect-submodules pystray
           main.py

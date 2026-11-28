@@ -107,6 +107,35 @@ def test_select_person():
     assert select_person([[(main[0], None)], [], [(main[1], None)]]) == [0, None, 0]
 
 
+def test_engines():
+    """Выбор движка, профиль скорости длинных видео, YOLO-бэкенд на реальной ONNX-модели."""
+    import tempfile
+    import analyzer
+    from analyzer import ENGINE_ORDER, ENGINES, engine_name, ensure_model, speed_profile
+    assert set(ENGINE_ORDER) == set(ENGINES) and engine_name("yolo_s").startswith("YOLO")
+    with tempfile.TemporaryDirectory() as d:  # модели YOLO нет -> без падения откат на MediaPipe
+        try:
+            ensure_model(Path(d), "yolo_n")
+        except RuntimeError:
+            pass  # нет сети в тесте: важно, что искали MediaPipe, а не упали на KeyError
+    assert speed_profile(30) == (960, 30.0)
+    assert speed_profile(100)[0] <= 720 and speed_profile(400) == (640, 20.0)
+    onnx = Path("/tmp/mdl/yolov8n-pose.onnx")
+    if onnx.exists():
+        from yolopose import YoloPose
+        y = YoloPose(onnx)
+        assert y.detect(np.full((480, 640, 3), 90, np.uint8)) == []
+        print("YOLO на пустом кадре: людей нет, формат вывода разобран")
+    # быстрые повторы (≈0,5 с на повтор) при малой частоте анализа
+    fast = make_curve([85] * 10, hold=1, move=5)
+    d = squat_data(fast)
+    d.fps = 20.0
+    r = analyze(d, EXERCISES["squat"])
+    n_fast = len(r.reps)
+    print("быстрые приседания:", n_fast, "из 10")
+    assert n_fast >= 9, n_fast
+
+
 def test_frontal():
     """Съёмка в лицо: без 3D бот ничего не считал бы, с 3D считает верно и узнаёт упражнение."""
     sq = make_curve([85, 90, 112, 80, 95])
@@ -252,6 +281,7 @@ if __name__ == "__main__":
     d, r = test_squat_counts()
     test_frontal()
     test_select_person()
+    test_engines()
     test_adaptive()
     test_pushup_counts()
     md, mr = test_auto_mixed()

@@ -21,7 +21,7 @@ import coord
 import i18n
 import report
 from i18n import tr
-from analyzer import Result, VideoError, ensure_model, process_video
+from analyzer import Result, VideoError, engine_name as analyzer_engine_name, ensure_model, process_video
 from stats import Stats
 from sync import Broadcaster, Syncer
 
@@ -276,7 +276,7 @@ def status_text(now: float | None = None) -> str:
                  + (tr("st_lastmsg", ago=ago(h["last_update"], now)) if h["last_update"] else ""))
     if h["last_error"]:
         lines.append(tr("st_lasterr", err=h["last_error"]))
-    lines.append(tr("st_model", m=MODEL_VARIANT))
+    lines.append(tr("st_model", m=analyzer_engine_name(MODEL_VARIANT)))
     if SYNCER.chat_id is None:
         lines.append(tr("st_nostore"))
     else:
@@ -540,7 +540,7 @@ def build_app(token: str, work_dir: Path, models_dir: Path, stats: Stats, cfg: d
     analyzer.MAX_SECONDS = int(cfg.get("max_video_seconds", 0) or 0)  # по умолчанию длина видео не ограничена
     i18n.set_lang(cfg.get("language", "kk"))  # сообщения бота: казахский по умолчанию
     ALLOWED = {int(x) for x in cfg.get("allowed_user_ids", [])}
-    MODEL_VARIANT = cfg.get("pose_model", "heavy")
+    MODEL_VARIANT = cfg.get("pose_model", "heavy")  # можно менять из панели на лету
     STATS = stats
     WORK.mkdir(parents=True, exist_ok=True)
     busy = asyncio.Semaphore(1)  # видео обрабатываем по одному, чтобы не перегружать процессор

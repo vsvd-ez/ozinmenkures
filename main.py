@@ -311,6 +311,12 @@ def selftest() -> int:
         for name in ("full", "heavy"):
             model = RES_DIR / "models" / f"pose_landmarker_{name}.task"
             assert model.exists() and model.stat().st_size > 1_000_000, f"нет модели {model}"
+        for fn in ("yolov8n-pose.onnx", "yolov8s-pose.onnx"):
+            p = RES_DIR / "models" / fn
+            assert p.exists() and p.stat().st_size > 1_000_000, f"нет модели {p}"
+        from yolopose import YoloPose
+        y = YoloPose(RES_DIR / "models" / "yolov8n-pose.onnx")  # ONNX Runtime внутри exe работает
+        assert y.detect(np.full((240, 320, 3), 60, np.uint8)) == [], "YOLO на пустом кадре нашёл людей"
         if FROZEN:
             assert version() > 0, "в exe нет номера версии"
         tmp = APP_DIR / "work"
@@ -376,6 +382,8 @@ def ui_state(cfg: dict) -> dict:
         rows.append(("Роль", f"резерв, видео считает {who}", None))
     else:
         rows.append(("Роль", {"leader": "лидер: получаю и считаю видео", "solo": "одиночный режим"}.get(role, "определяется…"), None))
+    import analyzer
+    rows.append(("Модель", analyzer.engine_name(bot.MODEL_VARIANT), None))
     rows.append(("Видео обработано", f"{h['videos']}" + (f"  (ошибок: {h['failed']})" if h["failed"] else ""), None))
     if h["last_update"]:
         rows.append(("Последнее сообщение", bot.ago(h["last_update"], now), None))
@@ -387,7 +395,7 @@ def ui_state(cfg: dict) -> dict:
         rows.append(("Последняя ошибка", h["last_error"], "#ffb020"))
     v = version()
     ucol = {"error": "#ff5c6c", "uptodate": "#3ddc84", "ready": "#3ddc84"}.get(up["state"], "#ffb020" if updating else "#f2f5ff")
-    return {"state": state, "headline": headline, "rows": rows, "autostart": bool(cfg.get("autostart")),
+    return {"model": analyzer.engine_name(bot.MODEL_VARIANT), "state": state, "headline": headline, "rows": rows, "autostart": bool(cfg.get("autostart")),
             "build_text": (f"сборка {v}" if v else "из исходников") + f" · {bot.HOST}",
             "update_text": up["text"], "update_color": ucol, "update_progress": up["progress"],
             "videos": h["videos"]}
@@ -425,6 +433,16 @@ def run_with_tray(cfg: dict) -> None:
             time.sleep(2)  # дать увидеть «скачано и проверено»
             apply()
 
+    def switch_model() -> None:
+        import analyzer
+        import bot
+        cur = analyzer.ENGINE_ALIASES.get(bot.MODEL_VARIANT, bot.MODEL_VARIANT)
+        order = analyzer.ENGINE_ORDER
+        nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else order[0]
+        bot.MODEL_VARIANT = nxt  # со следующего видео
+        cfg["pose_model"] = nxt
+        save_config(cfg)
+
     def paste_token() -> None:
         tok = clipboard_token()
         if not tok:
@@ -440,7 +458,7 @@ def run_with_tray(cfg: dict) -> None:
         icon.stop()
         os._exit(0)
 
-    win = ui.UI(state_fn, {"update": check_updates, "token": paste_token, "autostart": toggle_autostart,
+    win = ui.UI(state_fn, {"update": check_updates, "token": paste_token, "autostart": toggle_autostart, "model": switch_model,
                            "log": open_log, "exit": quit_app})
     win.show_splash("Запускаюсь…")
 
