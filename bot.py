@@ -537,6 +537,7 @@ def build_app(token: str, work_dir: Path, models_dir: Path, stats: Stats, cfg: d
     global WORK, MODELS, ALLOWED, MODEL_VARIANT, STATS, SYNCER, busy
     WORK, MODELS = work_dir, models_dir
     import analyzer
+    analyzer.NUM_POSES = 3 if cfg.get("multi_person") else 1
     analyzer.MAX_SECONDS = int(cfg.get("max_video_seconds", 0) or 0)  # по умолчанию длина видео не ограничена
     i18n.set_lang(cfg.get("language", "kk"))  # сообщения бота: казахский по умолчанию
     ALLOWED = {int(x) for x in cfg.get("allowed_user_ids", [])}

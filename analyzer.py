@@ -156,6 +156,7 @@ def _resize(frame: np.ndarray, max_side: int) -> np.ndarray:
     return cv2.resize(frame, (int(w * scale) // 2 * 2, int(h * scale) // 2 * 2), interpolation=cv2.INTER_AREA)
 
 
+NUM_POSES = 1
 MAX_SECONDS = 0  # 0 = без ограничения длины видео (config.json: "max_video_seconds")
 
 
@@ -226,10 +227,11 @@ def select_person(frames: list, max_gap: int = 150) -> list:
 def speed_profile(duration: float, max_side: int = 960) -> tuple:
     """Длинные ролики считаем экономнее, чтобы загрузка не тянулась: меньше кадр и частота кадров.
     Возвращает (макс. сторона кадра, целевая частота кадров анализа)."""
-    if duration > 180:
-        return min(max_side, 640), 20.0
-    if duration > 75:
-        return min(max_side, 720), 24.0
+    # частоту кадров не режем сильно: быстрые повторы теряются; экономим в основном размером кадра
+    if duration > 300:
+        return min(max_side, 640), 24.0
+    if duration > 120:
+        return min(max_side, 720), 30.0
     return max_side, 30.0
 
 
@@ -253,7 +255,7 @@ def detect_landmarks(video_path: Path, model_path: Path, max_side: int = 960, ma
     options = None if yolo else vision.PoseLandmarkerOptions(
         base_options=mp_python.BaseOptions(model_asset_buffer=Path(model_path).read_bytes()),
         running_mode=vision.RunningMode.VIDEO,
-        num_poses=3,  # видим нескольких людей, чтобы не перескакивать на постороннего
+        num_poses=NUM_POSES,  # 1: самое устойчивое слежение; 3 — режим нескольких людей (config: multi_person)
         min_pose_detection_confidence=0.3,
         min_pose_presence_confidence=0.3,
         min_tracking_confidence=0.3,
@@ -521,7 +523,7 @@ def consensus_reps(angles: np.ndarray, body: Optional[np.ndarray], cfg: Exercise
 
 def analyze(data: VideoData, cfg: ExerciseConfig, mask: Optional[np.ndarray] = None,
             side: Optional[str] = None) -> Result:
-    _WIN[0] = 3 if data.fps < 26 else 5
+    _WIN[0] = 3 if data.fps < 22 else 5
     side = side or pick_side(data)
     j = LEFT if side == "left" else RIGHT
     a, b, c = (j[n] for n in cfg.joints)
@@ -658,7 +660,7 @@ def analyze_auto(data: VideoData, forced: Optional[str] = None) -> list:
     """Сам определяет упражнение по положению тела в каждом кадре.
     В одном видео могут быть и отжимания, и приседания: считаем каждое по своим кадрам.
     Если нужные суставы не видны (тело в кадре не целиком), считает по движению тела."""
-    _WIN[0] = 3 if data.fps < 26 else 5
+    _WIN[0] = 3 if data.fps < 22 else 5
     side = pick_side(data)
     orient = smooth(orientation_deg(data, side), max_gap=15, win=9)
     have_orient = float(np.mean(~np.isnan(orient))) >= 0.3

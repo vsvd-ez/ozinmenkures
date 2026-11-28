@@ -119,7 +119,7 @@ def test_engines():
         except RuntimeError:
             pass  # нет сети в тесте: важно, что искали MediaPipe, а не упали на KeyError
     assert speed_profile(30) == (960, 30.0)
-    assert speed_profile(100)[0] <= 720 and speed_profile(400) == (640, 20.0)
+    assert speed_profile(100) == (960, 30.0) and speed_profile(400) == (640, 24.0)
     onnx = Path("/tmp/mdl/yolov8n-pose.onnx")
     if onnx.exists():
         from yolopose import YoloPose
