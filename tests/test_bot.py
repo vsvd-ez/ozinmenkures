@@ -1,3 +1,4 @@
+import time
 """Проверка сообщений бота на поддельных объектах Telegram (без сети)."""
 import asyncio, sys, tempfile
 from pathlib import Path
@@ -138,6 +139,24 @@ async def video_flow():
         assert m2.reply_video.called
 
 
+async def status_flow():
+    """/status: читается без ошибок, показывает связь, видео и другие компьютеры."""
+    st = setup()
+    bot.HEALTH.update(online=True, last_ok=time.time(), last_update=time.time() - 120, videos=3, failed=1, last_error="10:00 Oops")
+    bot.BUILD = 9
+    st.data["hosts"]["bbbb"] = [time.time() - 3 * 3600, {"name": "OFFICE-PC", "build": 8}]
+    st.heartbeat("HOME-PC", 9)
+    m = fake_msg(); u, c = fake_update(m); await bot.cmd_status(u, c)
+    txt = m.reply_text.call_args[0][0]
+    print(txt)
+    assert "работает ✅" in txt and "принято 3, с ошибкой 1" in txt and "Oops" in txt
+    assert "OFFICE-PC, сборка 8: не отвечает" in txt and "(этот)" in txt
+    bot.HEALTH["online"] = False
+    assert "НЕТ связи" in bot.status_text()
+    assert bot.ago(1000, 1030) == "30 с назад" and bot.duration(3700) == "1 ч 1 мин"
+    bot.HEALTH.update(online=None, videos=0, failed=0, last_error=None)
+
+
 async def update_flow():
     """/update: владелец обновляет, чужой получает отказ, «последняя версия» ничего не перезапускает."""
     st = setup()
@@ -175,4 +194,4 @@ async def post_init_scenario():
 
 
 if __name__ == "__main__":
-    test_format(); test_hints(); test_approx(); asyncio.run(scenario()); asyncio.run(video_flow()); asyncio.run(update_flow()); asyncio.run(post_init_scenario()); print("BOT OK")
+    test_format(); test_hints(); test_approx(); asyncio.run(scenario()); asyncio.run(video_flow()); asyncio.run(update_flow()); asyncio.run(status_flow()); asyncio.run(post_init_scenario()); print("BOT OK")

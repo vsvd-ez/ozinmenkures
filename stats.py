@@ -29,7 +29,7 @@ MILESTONES = [100, 500, 1000, 2500, 5000, 10000]
 
 def empty() -> dict:
     return {"v": 1, "counts": {}, "prs": {}, "names": {}, "goals": {}, "chats": {}, "vids": {},
-            "sent": {}, "claims": {}, "owner": [0, None]}
+            "sent": {}, "claims": {}, "owner": [0, None], "hosts": {}}
 
 
 def _lww(a, b):
@@ -50,7 +50,7 @@ def merge(a: dict, b: dict, now: float) -> dict:
         for key, v in b.get(k, {}).items():
             m[key] = max(m[key], v) if key in m else v
         out[k] = m
-    for k in ("names", "goals", "chats"):
+    for k in ("names", "goals", "chats", "hosts"):
         m = dict(a.get(k, {}))
         for key, v in b.get(k, {}).items():
             m[key] = _lww(m.get(key), v)
@@ -62,6 +62,7 @@ def merge(a: dict, b: dict, now: float) -> dict:
     out["owner"] = _lww(a.get("owner"), b.get("owner")) or [0, None]
     # детерминированная чистка старого
     out["vids"] = {k: v for k, v in out["vids"].items() if v >= now - VID_TTL}
+    out["hosts"] = {k: v for k, v in out["hosts"].items() if v[0] >= now - 30 * 86400}
     cutoff = (datetime.fromtimestamp(now, timezone.utc) - timedelta(days=SLOT_TTL_DAYS)).strftime(DAY_FMT)
     for k in ("sent", "claims"):
         out[k] = {key: v for key, v in out[k].items() if key[:10] >= cutoff}
@@ -182,6 +183,15 @@ class Stats:
         for k in keys:
             self.data["vids"][k] = now
         self._changed()
+
+    def heartbeat(self, host: str, build: int) -> None:
+        """Отметка «этот компьютер жив»: по ней /status показывает, какие компьютеры работают."""
+        self.data["hosts"][self.inst] = [self.clock(), {"name": host, "build": build}]
+        self._changed()
+
+    def hosts(self) -> dict:
+        """instance_id -> (время последней отметки, имя компьютера, сборка)."""
+        return {k: (v[0], v[1].get("name", k), v[1].get("build", 0)) for k, v in self.data.get("hosts", {}).items()}
 
     def set_name(self, uid: int, name: str) -> None:
         cur = self.data["names"].get(str(uid))

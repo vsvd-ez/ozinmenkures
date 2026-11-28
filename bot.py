@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import socket
 import time
 import uuid
 from pathlib import Path
@@ -34,6 +35,11 @@ STATS: Stats
 SYNCER: Syncer
 LAST_ACTIVITY: float = time.time()  # когда в последний раз что-то приходило (автообновление ждёт тишины)
 UPDATE_HOOK = None  # задаётся из main: проверка и скачивание обновления
+BUILD = 0  # номер сборки, задаётся из main
+HOST = socket.gethostname()
+HEARTBEAT_EVERY = 1800  # раз в полчаса отмечаемся в общей статистике (другие компьютеры видят, что мы живы)
+HEALTH = {"started": time.time(), "online": None, "last_ok": 0.0, "last_update": 0.0, "last_error": None,
+          "videos": 0, "failed": 0}
 busy: asyncio.Semaphore = asyncio.Semaphore(1)
 
 HELP = (
@@ -49,6 +55,7 @@ HELP = (
     "/top: рейтинг за день, неделю и всё время\n"
     "/goal 50: дневная цель в повторах\n"
     "/video: ответьте этой командой на видео, чтобы получить ролик с разметкой повторов\n"
+    "/status: работает ли бот, на каких компьютерах, когда была последняя ошибка\n"
     "/mute и /unmute: выключить или включить ежедневные итоги в этом чате\n\n"
     "Работаю и в группах: достаточно отправить видео, подписи не нужны."
 )
@@ -136,7 +143,7 @@ def format_results(results: list) -> str:
 async def register(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Запоминаем имя пользователя и чат (куда потом слать ежедневные итоги)."""
     global LAST_ACTIVITY
-    LAST_ACTIVITY = time.time()
+    LAST_ACTIVITY = HEALTH["last_update"] = time.time()
     if not allowed(update):
         return
     u, c = update.effective_user, update.effective_chat
@@ -238,6 +245,85 @@ async def cmd_update(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     await update.message.reply_text(status + "\nПерезапускаюсь, это займёт около минуты.")
     await asyncio.sleep(1)
     apply()
+
+
+def ago(ts: float, now: float | None = None) -> str:
+    d = max(0, int((now or time.time()) - ts))
+    if d < 90:
+        return f"{d} с назад"
+    if d < 5400:
+        return f"{d // 60} мин назад"
+    if d < 172800:
+        return f"{d // 3600} ч назад"
+    return f"{d // 86400} дн назад"
+
+
+def duration(sec: float) -> str:
+    sec = int(sec)
+    d, h, m = sec // 86400, sec % 86400 // 3600, sec % 3600 // 60
+    return " ".join(x for x in (f"{d} дн" if d else "", f"{h} ч" if h else "", f"{m} мин" if m or not (d or h) else "") if x)
+
+
+def status_text(now: float | None = None) -> str:
+    now = now or time.time()
+    h = HEALTH
+    online = h["online"]
+    head = ("работает ✅" if online else "НЕТ связи с Telegram ❌" if online is False else "запускается…")
+    lines = [f"{BOT_NAME}: {head}",
+             f"Этот компьютер: {HOST}" + (f", сборка {BUILD}" if BUILD else "") + f", работает {duration(now - h['started'])}"]
+    if online is False and h["last_ok"]:
+        lines.append(f"Связь с Telegram пропала, последний ответ {ago(h['last_ok'], now)}.")
+    busy_now = busy.locked()
+    lines.append("Сейчас: " + ("анализирует видео" if busy_now else "свободен"))
+    lines.append(f"Видео с запуска: принято {h['videos']}, с ошибкой {h['failed']}"
+                 + (f". Последнее сообщение: {ago(h['last_update'], now)}" if h["last_update"] else ""))
+    if h["last_error"]:
+        lines.append(f"Последняя ошибка: {h['last_error']}")
+    lines.append(f"Модель позы: {MODEL_VARIANT}")
+    if SYNCER.chat_id is None:
+        lines.append("Общее хранилище: не настроено (/storage), статистика только на этом компьютере")
+    else:
+        lines.append("Общее хранилище: " + ("синхронизация работает" if not SYNCER.last_error else f"ошибка: {SYNCER.last_error}"))
+    hosts = STATS.hosts()
+    if len(hosts) > 1:
+        lines.append("Компьютеры:")
+        for inst, (ts, name, build) in sorted(hosts.items(), key=lambda kv: -kv[1][0]):
+            me = inst == STATS.inst
+            alive = me and online is not False or now - ts < HEARTBEAT_EVERY * 2.5
+            lines.append(f"• {name}{' (этот)' if me else ''}" + (f", сборка {build}" if build else "") + ": "
+                         + ("работает" if alive else f"не отвечает, был {ago(ts, now)}"))
+    return "\n".join(lines)
+
+
+async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not allowed(update):
+        return
+    await update.message.reply_text(status_text())
+
+
+async def health_loop(bot) -> None:
+    """Раз в минуту проверяет связь с Telegram, раз в полчаса отмечается в общей статистике."""
+    beat = 0.0
+    n = 0
+    await asyncio.sleep(5)
+    while True:
+        try:
+            await asyncio.wait_for(bot.get_me(), 25)
+            if HEALTH["online"] is False:
+                log.info("Связь с Telegram восстановилась")
+            HEALTH["online"], HEALTH["last_ok"] = True, time.time()
+        except Exception as e:  # noqa: BLE001
+            if HEALTH["online"] is not False:
+                log.warning("Нет связи с Telegram: %s", e)
+            HEALTH["online"] = False
+        if time.time() - beat >= HEARTBEAT_EVERY and HEALTH["online"]:
+            STATS.heartbeat(HOST, BUILD)
+            beat = time.time()
+        n += 1
+        if n % 10 == 0:
+            log.info("Жив: связь %s, видео %s, ошибок %s", "есть" if HEALTH["online"] else "НЕТ",
+                     HEALTH["videos"], HEALTH["failed"])
+        await asyncio.sleep(60)
 
 
 async def cmd_sync(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -361,12 +447,16 @@ async def analyze_video(video_msg, forced: str | None) -> None:
         if counted and video_msg.from_user:
             text += "\n\n" + record_stats(video_msg, counted)
         await video_msg.reply_text(text, reply_markup=video_button())
+        HEALTH["videos"] += 1
     except VideoError as e:
+        HEALTH["failed"] += 1
         await video_msg.reply_text(str(e))
     except BadRequest as e:
         await video_msg.reply_text(f"Не получилось скачать видео: {e}")
     except Exception:  # noqa: BLE001
         log.exception("Ошибка обработки видео")
+        HEALTH["failed"] += 1
+        HEALTH["last_error"] = f"{time.strftime('%H:%M')} ошибка обработки видео"
         await video_msg.reply_text("Что-то пошло не так при обработке видео. Попробуйте ещё раз.")
     finally:
         global LAST_ACTIVITY
@@ -435,6 +525,7 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
         # тот же токен слушает другой компьютер: это нормально, обновления делятся между ними
         log.warning("Другой экземпляр бота тоже слушает Telegram (конфликт), продолжаю.")
         return
+    HEALTH["last_error"] = f"{time.strftime('%H:%M')} {type(context.error).__name__}: {context.error}"
     log.error("Ошибка в боте", exc_info=context.error)
 
 
@@ -464,13 +555,15 @@ def build_app(token: str, work_dir: Path, models_dir: Path, stats: Stats, cfg: d
                 BotCommand("me", "моя статистика"), BotCommand("top", "рейтинг"),
                 BotCommand("goal", "дневная цель, например /goal 50"),
                 BotCommand("video", "видео с разметкой (ответом на видео)"),
+                BotCommand("status", "работает ли бот и на каком компьютере"),
                 BotCommand("mute", "выключить ежедневные итоги"), BotCommand("unmute", "включить ежедневные итоги"),
                 BotCommand("help", "как пользоваться")])
         except Exception as e:  # noqa: BLE001
             log.warning("Не удалось обновить имя или команды: %s", e)
         bcast = Broadcaster(stats, SYNCER, lambda chat, text: bot.send_message(chat, text),
                             cfg.get("report_hours", {"eve": 21}))
-        app.bot_data["tasks"] = [asyncio.create_task(SYNCER.run()), asyncio.create_task(bcast.run())]
+        app.bot_data["tasks"] = [asyncio.create_task(SYNCER.run()), asyncio.create_task(bcast.run()),
+                                   asyncio.create_task(health_loop(bot))]
 
     async def post_shutdown(app: Application) -> None:
         for t in app.bot_data.get("tasks", []):
@@ -491,6 +584,7 @@ def build_app(token: str, work_dir: Path, models_dir: Path, stats: Stats, cfg: d
     app.add_handler(CommandHandler("storage", cmd_storage))
     app.add_handler(CommandHandler("sync", cmd_sync))
     app.add_handler(CommandHandler("update", cmd_update))
+    app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("video", cmd_video))
     app.add_handler(CallbackQueryHandler(on_video_button, pattern=r"^vid$"))
     app.add_handler(MessageHandler(filters.VIDEO | filters.Document.VIDEO, on_video))

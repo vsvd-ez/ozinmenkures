@@ -325,7 +325,7 @@ def selftest() -> int:
 
 # ---------------------------------------------------------------- значок в трее
 
-def make_icon_image():
+def make_icon_image(ok: bool = True):
     from PIL import Image, ImageDraw
     img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
@@ -333,7 +333,7 @@ def make_icon_image():
     d.rectangle((14, 29, 50, 35), fill="white")  # гриф гантели
     d.rounded_rectangle((8, 18, 17, 46), radius=3, fill="white")
     d.rounded_rectangle((47, 18, 56, 46), radius=3, fill="white")
-    d.ellipse((38, 38, 62, 62), fill=(46, 204, 64, 255), outline="white", width=3)  # зелёный индикатор «работает»
+    d.ellipse((38, 38, 62, 62), fill=(46, 204, 64, 255) if ok else (229, 57, 53, 255), outline="white", width=3)  # зелёный = связь есть, красный = нет
     return img
 
 
@@ -373,7 +373,7 @@ def run_with_tray(cfg: dict) -> None:
 
     v = version()
     menu = pystray.Menu(
-        pystray.MenuItem("Ozinmen Kures: бот работает", None, enabled=False),
+        pystray.MenuItem(lambda item: "Ozinmen Kures: бот работает" if __import__("bot").HEALTH["online"] is not False else "Ozinmen Kures: НЕТ связи с Telegram", None, enabled=False),
         pystray.MenuItem(f"Версия: сборка {v}" if v else "Версия: из исходников", None, enabled=False),
         pystray.MenuItem("Запускать вместе с Windows", bg(toggle_autostart), checked=lambda item: bool(cfg.get("autostart"))),
         pystray.MenuItem("Проверить обновления", bg(check_updates)),
@@ -387,7 +387,24 @@ def run_with_tray(cfg: dict) -> None:
         run_forever(cfg, in_thread=True)
         os._exit(0)  # бот завершился сам (например, неверный токен): убираем и значок
 
+    def watch() -> None:
+        """Значок и подсказка отражают состояние: зелёный = связь с Telegram есть, красный = нет."""
+        import bot as botmod
+        last = None
+        while True:
+            time.sleep(15)
+            online = botmod.HEALTH["online"]
+            if online is None or online == last:
+                continue
+            last = online
+            try:
+                icon.icon = make_icon_image(bool(online))
+                icon.title = "Ozinmen Kures: бот работает" if online else "Ozinmen Kures: НЕТ связи с Telegram"
+            except Exception:  # noqa: BLE001
+                log.exception("Не удалось обновить значок")
+
     threading.Thread(target=worker, daemon=True, name="bot").start()
+    threading.Thread(target=watch, daemon=True, name="tray-watch").start()
     if FROZEN and cfg.get("auto_update", True):
         threading.Thread(target=updater_loop, daemon=True, name="updater").start()
     icon.run()
@@ -405,6 +422,7 @@ def run_forever(cfg: dict, in_thread: bool = False) -> None:
     from stats import Stats
 
     bot.UPDATE_HOOK = update_check
+    bot.BUILD = version()
     models = RES_DIR / "models" if FROZEN else APP_DIR / "models"
     token = os.getenv("BOT_TOKEN") or cfg["token"]
     stats = Stats(DATA_DIR / "stats.json", cfg["instance_id"], float(cfg.get("utc_offset", 5)))
