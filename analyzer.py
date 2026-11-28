@@ -62,6 +62,7 @@ class VideoData:
     height: int
     stride: int
     landmarks: np.ndarray  # (кадры, 33, 3): x_px, y_px, visibility; NaN если человека нет
+    world: Optional[np.ndarray] = None  # (кадры, 33, 4): x, y, z в метрах + visibility; работает и при съёмке в лицо
 
 
 @dataclass
@@ -167,7 +168,7 @@ def detect_landmarks(video_path: Path, model_path: Path, max_side: int = 960, ma
         min_pose_presence_confidence=0.3,
         min_tracking_confidence=0.3,
     )
-    rows, w, h = [], 0, 0
+    rows, wrows, w, h = [], [], 0, 0
     idx = 0
     with vision.PoseLandmarker.create_from_options(options) as landmarker:
         while True:
@@ -181,17 +182,23 @@ def detect_landmarks(video_path: Path, model_path: Path, max_side: int = 960, ma
                 image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
                 res = landmarker.detect_for_video(image, int(len(rows) * 1000 / out_fps))
                 row = np.full((33, 3), np.nan, dtype=np.float32)
+                wrow = np.full((33, 4), np.nan, dtype=np.float32)
                 if res.pose_landmarks:
                     for j, p in enumerate(res.pose_landmarks[0]):
                         row[j] = (p.x * w, p.y * h, p.visibility if p.visibility is not None else 0.0)
+                if getattr(res, "pose_world_landmarks", None):
+                    for j, p in enumerate(res.pose_world_landmarks[0]):
+                        wrow[j] = (p.x, p.y, p.z, p.visibility if p.visibility is not None else 0.0)
                 rows.append(row)
+                wrows.append(wrow)
                 if progress and total:
                     progress(min(1.0, idx / total))
             idx += 1
     cap.release()
     if not rows:
         raise VideoError("В видео не нашлось кадров.")
-    return VideoData(out_fps, w, h, stride, np.stack(rows))
+    world = np.stack(wrows)
+    return VideoData(out_fps, w, h, stride, np.stack(rows), world if np.isfinite(world[:, :, 0]).any() else None)
 
 
 # ---------------------------------------------------------------- углы
@@ -211,6 +218,23 @@ def _angle_series(lm: np.ndarray, a: int, b: int, c: int) -> np.ndarray:
     vis = np.minimum.reduce([lm[:, a, 2], lm[:, b, 2], lm[:, c, 2]])
     ang[~(vis >= MIN_VIS)] = np.nan  # заодно отсекает NaN
     return ang
+
+
+def _angle_series3(world: np.ndarray, a: int, b: int, c: int) -> np.ndarray:
+    """Угол сустава в 3D (метры): не зависит от того, спереди или сбоку снимали."""
+    A, B, C = world[:, a, :3], world[:, b, :3], world[:, c, :3]
+    ba, bc = A - B, C - B
+    cos = (ba * bc).sum(1) / (np.linalg.norm(ba, axis=1) * np.linalg.norm(bc, axis=1) + 1e-9)
+    ang = np.degrees(np.arccos(np.clip(cos, -1, 1)))
+    vis = np.minimum.reduce([world[:, a, 3], world[:, b, 3], world[:, c, 3]])
+    ang[~(vis >= MIN_VIS)] = np.nan
+    return ang
+
+
+def _spread(x: np.ndarray) -> float:
+    """Размах сигнала (5-й…95-й процентиль): есть ли в нём вообще повторяющееся движение."""
+    v = x[~np.isnan(x)]
+    return float(np.percentile(v, 95) - np.percentile(v, 5)) if len(v) >= 15 else 0.0
 
 
 def smooth(x: np.ndarray, max_gap: int = 10, win: int = 5) -> np.ndarray:
@@ -296,10 +320,28 @@ class RepCounter:
 ORIENT_SPLIT = 45.0  # градусов от горизонтали: меньше = лежит (отжимания), больше = стоит (приседания)
 
 
+def orientation_3d(data: VideoData) -> np.ndarray:
+    """Наклон туловища в 3D: ~0-25° лёжа (отжимания), ~70-90° стоя. Верно и при съёмке в лицо,
+    где в плоском кадре лежащий человек выглядит «стоящим»."""
+    w = data.world
+    ang = np.full(len(w), np.nan)
+    ok = np.minimum.reduce([w[:, i, 3] for i in (11, 12, 23, 24)]) >= MIN_VIS
+    sh = (w[:, 11, :3] + w[:, 12, :3]) / 2
+    hp = (w[:, 23, :3] + w[:, 24, :3]) / 2
+    v = sh - hp
+    a3 = np.degrees(np.arctan2(np.abs(v[:, 1]), np.hypot(v[:, 0], v[:, 2]) + 1e-9))
+    ang[ok] = a3[ok]
+    return ang
+
+
 def orientation_deg(data: VideoData, side: str) -> np.ndarray:
     """Угол линии «плечо → ноги» от горизонтали: ~10-30° в отжиманиях, ~70-90° в приседаниях."""
     j = LEFT if side == "left" else RIGHT
     lm = data.landmarks
+    if data.world is not None:
+        o3 = orientation_3d(data)
+        if float(np.mean(~np.isnan(o3))) >= 0.3:
+            return o3
     ang = np.full(len(lm), np.nan)
     for name in ("hip", "knee", "ankle"):  # самая дальняя от плеча видимая точка перекрывает предыдущие
         s, a = lm[:, j["shoulder"]], lm[:, j[name]]
@@ -384,6 +426,18 @@ def analyze(data: VideoData, cfg: ExerciseConfig, mask: Optional[np.ndarray] = N
         angles = np.where(mask, angles, np.nan)
         if body is not None:
             body = np.where(mask, body, np.nan)
+    fr = diagnose(data, side)["frontal_ratio"] if data.world is not None else None
+    if data.world is not None and (_spread(angles) < 40 or (fr is not None and fr > 0.6)):
+        # съёмка в лицо: плоские углы почти не меняются или «прыгают», берём углы в 3D
+        a3 = smooth(_angle_series3(data.world, a, b, c))
+        if mask is not None:
+            a3 = np.where(mask, a3, np.nan)
+        if _spread(a3) >= 40:
+            angles = a3
+            if cfg.check_body:
+                body = smooth(_angle_series3(data.world, j["shoulder"], j["hip"], j["ankle"]))
+                if mask is not None:
+                    body = np.where(mask, body, np.nan)
 
     reps = consensus_reps(angles, body, cfg, data.fps)
 

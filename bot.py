@@ -89,13 +89,24 @@ def shooting_hints(results: list) -> list:
 
 
 def format_results(results: list) -> str:
-    """Только счёт: «12 Приседаний» и «10 Отжиманий», каждое с новой строки."""
+    """Счёт («12 Приседаний», «10 Отжиманий») и, только если есть что сказать, короткие пометки:
+    какие повторы сделаны не до конца или с неровным телом."""
     counted = [r for r in results if r.total > 0]
     if not counted:
         return tr("zero")
     order = {"pushup": 0, "squat": 1}
-    return "\n".join(f"{r.total} {report.plural(r.total, report.EX_FORMS[r.exercise.key])}"
-                     for r in sorted(counted, key=lambda r: order[r.exercise.key]))
+    counted.sort(key=lambda r: order[r.exercise.key])
+    lines = [f"{r.total} {report.plural(r.total, report.EX_FORMS[r.exercise.key])}" for r in counted]
+    for r in counted:
+        ex = report.EX_ONE[r.exercise.key]
+        if r.approx:
+            lines.append(tr("flag_hint", ex=ex))
+            continue
+        if r.partial:
+            lines.append(tr("flag_partial", ex=ex, nums=", ".join(str(x.number) for x in r.partial)))
+        if r.exercise.check_body and r.body_bad:
+            lines.append(tr("flag_body", ex=ex, nums=", ".join(str(x.number) for x in r.body_bad)))
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------- служебное
@@ -117,6 +128,27 @@ async def register(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if allowed(update):
         await update.message.reply_text(tr("help"))
+        await send_guide(update.message)
+
+
+ASSETS = Path(__file__).resolve().parent / "assets"
+
+
+async def send_guide(message) -> None:
+    """Картинка «как снимать видео» на языке бота (одной картинкой)."""
+    path = ASSETS / f"guide_{i18n.LANG}.png"
+    if not path.exists():
+        return
+    try:
+        with open(path, "rb") as fh:
+            await message.reply_photo(fh, caption=tr("guide_caption"))
+    except Exception as e:  # noqa: BLE001
+        log.warning("Не удалось отправить инструкцию: %s", e)
+
+
+async def cmd_guide(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if allowed(update):
+        await send_guide(update.message)
 
 
 async def cmd_me(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -522,7 +554,7 @@ def build_app(token: str, work_dir: Path, models_dir: Path, stats: Stats, cfg: d
             await bot.set_my_commands([
                 BotCommand("me", tr("cmd_me")), BotCommand("top", tr("cmd_top")),
                 BotCommand("goal", tr("cmd_goal")), BotCommand("video", tr("cmd_video")),
-                BotCommand("status", tr("cmd_status")),
+                BotCommand("status", tr("cmd_status")), BotCommand("guide", tr("cmd_guide")),
                 BotCommand("mute", tr("cmd_mute")), BotCommand("unmute", tr("cmd_unmute")),
                 BotCommand("help", tr("cmd_help"))])
         except Exception as e:  # noqa: BLE001
@@ -562,6 +594,7 @@ def build_app(token: str, work_dir: Path, models_dir: Path, stats: Stats, cfg: d
     app.add_handler(CommandHandler("sync", cmd_sync))
     app.add_handler(CommandHandler("update", cmd_update))
     app.add_handler(CommandHandler("status", cmd_status))
+    app.add_handler(CommandHandler("guide", cmd_guide))
     app.add_handler(CommandHandler("video", cmd_video))
     app.add_handler(CallbackQueryHandler(on_video_button, pattern=r"^vid$"))
     app.add_handler(MessageHandler(filters.VIDEO | filters.Document.VIDEO, on_video))

@@ -41,8 +41,12 @@ def test_format():
     assert bot.format_results([res("pushup", 0), res("squat", 21)]) == "21 Приседание"
     assert bot.format_results([res("pushup", 3), res("squat", 0)]) == "3 Отжимания"
     assert bot.format_results([res("pushup", 11)]) == "11 Отжиманий"
+    assert bot.format_results([res("pushup", 5), res("squat", 6, partial=(2, 5))]) == \
+        "5 Отжиманий\n6 Приседаний\n⚠️ Приседание: не до конца, №2, 5"
+    pb = res("pushup", 4); pb.reps[2].body_ok = False
+    assert bot.format_results([pb]).endswith("⚠️ Отжимание: тело не по прямой, №3"), bot.format_results([pb])
     r = res("squat", 4); r.approx = True
-    assert bot.format_results([res("pushup", 0), r]) == "4 Приседания"  # без пояснений и значков
+    assert bot.format_results([res("pushup", 0), r]).startswith("4 Приседания\nℹ️")
     zero = res("squat", 0)
     txt = bot.format_results([res("pushup", 0), zero])
     assert "Повторов не засчитано" in txt and len(txt.splitlines()) == 1
@@ -204,6 +208,22 @@ async def kazakh_flow():
         i18n.set_lang("ru")
 
 
+async def guide_flow():
+    """/guide и /start присылают одну картинку на языке бота."""
+    import i18n
+    setup()
+    for lang in ("kk", "ru"):
+        i18n.set_lang(lang)
+        m = fake_msg(); m.reply_photo = AsyncMock(); u, c = fake_update(m)
+        await bot.cmd_guide(u, c)
+        assert m.reply_photo.await_count == 1, lang
+        assert (bot.ASSETS / f"guide_{lang}.png").stat().st_size > 50_000
+        m2 = fake_msg(); m2.reply_photo = AsyncMock(); u, c = fake_update(m2)
+        await bot.start(u, c)
+        assert m2.reply_photo.await_count == 1 and "/guide" in m2.reply_text.call_args[0][0]
+    i18n.set_lang("ru")
+
+
 async def update_flow():
     """/update: владелец обновляет, чужой получает отказ, «последняя версия» ничего не перезапускает."""
     st = setup()
@@ -241,4 +261,4 @@ async def post_init_scenario():
 
 
 if __name__ == "__main__":
-    test_format(); asyncio.run(scenario()); asyncio.run(video_flow()); asyncio.run(health_flow()); asyncio.run(kazakh_flow()); asyncio.run(update_flow()); asyncio.run(status_flow()); asyncio.run(post_init_scenario()); print("BOT OK")
+    test_format(); asyncio.run(scenario()); asyncio.run(video_flow()); asyncio.run(health_flow()); asyncio.run(kazakh_flow()); asyncio.run(guide_flow()); asyncio.run(update_flow()); asyncio.run(status_flow()); asyncio.run(post_init_scenario()); print("BOT OK")

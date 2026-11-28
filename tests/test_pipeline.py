@@ -57,6 +57,52 @@ def pushup_data(elbow_angles, body_angles):
     return VideoData(FPS, W, H, 1, lm)
 
 
+def frontal_squat_data(angles, with_world=True):
+    """Снято в лицо: в плоском кадре ноги стоят «столбиком» (угол в колене всегда ~180°), настоящий угол виден только в 3D."""
+    n = len(angles)
+    lm = np.full((n, 33, 3), np.nan, dtype=np.float32)
+    world = np.full((n, 33, 4), np.nan, dtype=np.float32)
+    for i, th in enumerate(angles):
+        knee, hip = joint_chain(np.array([0.0, 0.0]), 100, 100, th, np.array([0.3, 1.0]) / np.linalg.norm([0.3, 1.0]))  # (вперёд, вверх)
+        sh_f, sh_u = hip[0] - 10, hip[1] + 110
+        for lat, ids in ((60.0, (11, 23, 25, 27)), (-60.0, (12, 24, 26, 28))):
+            for idx, (f, u) in zip(ids, ((sh_f, sh_u), tuple(hip), tuple(knee), (0.0, 0.0))):
+                lm[i, idx] = (320 + lat, 440 - u, 0.95)  # в кадре вперёд-назад не видно
+                world[i, idx] = (lat / 1000, -u / 1000, f / 1000, 0.95)
+    return VideoData(FPS, W, H, 1, lm, world if with_world else None)
+
+
+def frontal_pushup_data(elbow_angles, with_world=True):
+    """Отжимания, камера у пола лицом к человеку: плечи и таз в кадре почти в одной точке, локоть «столбиком»."""
+    n = len(elbow_angles)
+    lm = np.full((n, 33, 3), np.nan, dtype=np.float32)
+    world = np.full((n, 33, 4), np.nan, dtype=np.float32)
+    for i, el in enumerate(elbow_angles):
+        elbow, sh = joint_chain(np.array([0.0, 0.0]), 80, 80, el, np.array([-0.2, 1.0]) / np.linalg.norm([-0.2, 1.0]))  # (вперёд, вверх)
+        hip, ank = (sh[0] + 120, sh[1] - 10), (sh[0] + 240, sh[1] - 20)
+        for lat, ids in ((70.0, (15, 13, 11, 23, 27)), (-70.0, (16, 14, 12, 24, 28))):
+            for idx, (f, u) in zip(ids, ((0.0, 0.0), tuple(elbow), tuple(sh), hip, ank)):
+                lm[i, idx] = (320 + lat * (1.2 if idx in (15, 16) else 1.0), 440 - u, 0.95)
+                world[i, idx] = (lat / 1000, -u / 1000, f / 1000, 0.95)
+    return VideoData(FPS, W, H, 1, lm, world if with_world else None)
+
+
+def test_frontal():
+    """Съёмка в лицо: без 3D бот ничего не считал бы, с 3D считает верно и узнаёт упражнение."""
+    sq = make_curve([85, 90, 112, 80, 95])
+    flat = analyze(frontal_squat_data(sq, with_world=False), EXERCISES["squat"]).total
+    r = analyze(frontal_squat_data(sq), EXERCISES["squat"])
+    print("в лицо, приседания: без 3D", flat, "с 3D", r.total, "неполных", [x.number for x in r.partial])
+    assert flat != 5 and r.total == 5 and [x.number for x in r.partial] == [3]
+    by = {x.exercise.key: x.total for x in analyze_auto(frontal_squat_data(sq))}
+    assert by == {"squat": 5, "pushup": 0}, by
+    pu = make_curve([70, 75, 88, 72, 80], top=165)
+    flat = {x.exercise.key: x.total for x in analyze_auto(frontal_pushup_data(pu, with_world=False))}
+    by = {x.exercise.key: x.total for x in analyze_auto(frontal_pushup_data(pu))}
+    print("в лицо, отжимания: без 3D", flat, "с 3D", by)
+    assert by == {"squat": 0, "pushup": 5}, by
+
+
 def test_squat_counts():
     data = squat_data(make_curve([85, 90, 112, 80, 95, 118]))  # 6 повторов, 2 недоприседа (112, 118)
     r = analyze(data, EXERCISES["squat"])
@@ -184,6 +230,7 @@ def test_render(data, r):
 
 if __name__ == "__main__":
     d, r = test_squat_counts()
+    test_frontal()
     test_adaptive()
     test_pushup_counts()
     md, mr = test_auto_mixed()

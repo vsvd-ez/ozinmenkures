@@ -79,6 +79,7 @@ jobs:
           pyinstaller --onefile --noconsole --name OzinmenKures
           --add-data "models;models"
           --add-data "version.txt;."
+          --add-data "assets;assets"
           --collect-all mediapipe
           --collect-all imageio_ffmpeg
           --collect-submodules pystray
