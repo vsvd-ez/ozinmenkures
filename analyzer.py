@@ -135,6 +135,9 @@ def _resize(frame: np.ndarray, max_side: int) -> np.ndarray:
     return cv2.resize(frame, (int(w * scale) // 2 * 2, int(h * scale) // 2 * 2), interpolation=cv2.INTER_AREA)
 
 
+MAX_SECONDS = 0  # 0 = без ограничения длины видео (config.json: "max_video_seconds")
+
+
 def _open(video_path: Path, max_seconds: int):
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
@@ -143,19 +146,19 @@ def _open(video_path: Path, max_seconds: int):
     if fps <= 1 or fps > 240:
         fps = 30.0
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-    if total and total / fps > max_seconds:
+    if max_seconds and total and total / fps > max_seconds:
         cap.release()
         raise VideoError(f"Видео длиннее {max_seconds} секунд. Отправьте один подход покороче.")
     return cap, fps
 
 
-def detect_landmarks(video_path: Path, model_path: Path, max_side: int = 960, max_seconds: int = 120,
+def detect_landmarks(video_path: Path, model_path: Path, max_side: int = 960, max_seconds: Optional[int] = None,
                      progress: Optional[Callable[[float], None]] = None) -> VideoData:
     import mediapipe as mp
     from mediapipe.tasks import python as mp_python
     from mediapipe.tasks.python import vision
 
-    cap, src_fps = _open(video_path, max_seconds)
+    cap, src_fps = _open(video_path, MAX_SECONDS if max_seconds is None else max_seconds)
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
     stride = max(1, round(src_fps / 30))
     out_fps = src_fps / stride
