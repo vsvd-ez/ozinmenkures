@@ -56,10 +56,11 @@ jobs:
           $repo = $env:GITHUB_REPOSITORY
           gh api "repos/$repo/git/refs" -f ref=refs/heads/ui-shots -f sha=$env:GITHUB_SHA 2>$null | Out-Null
           foreach ($f in Get-ChildItem shots -Filter *.png) {
-            $b64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($f.FullName))
+            $body = @{ message = "shots"; branch = "ui-shots"; content = [Convert]::ToBase64String([IO.File]::ReadAllBytes($f.FullName)) }
             $sha = gh api "repos/$repo/contents/shots/$($f.Name)?ref=ui-shots" --jq .sha 2>$null
-            if ($sha) { gh api -X PUT "repos/$repo/contents/shots/$($f.Name)" -f message="shots" -f branch=ui-shots -f content=$b64 -f sha=$sha | Out-Null }
-            else { gh api -X PUT "repos/$repo/contents/shots/$($f.Name)" -f message="shots" -f branch=ui-shots -f content=$b64 | Out-Null }
+            if ($sha) { $body.sha = $sha }
+            $body | ConvertTo-Json | Set-Content -Path body.json -Encoding utf8
+            gh api -X PUT "repos/$repo/contents/shots/$($f.Name)" --input body.json | Out-Null
           }
 
       - uses: actions/upload-artifact@v4

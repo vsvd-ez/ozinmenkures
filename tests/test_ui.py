@@ -66,5 +66,6 @@ def shots():
 if __name__ == "__main__":
     test_state()
     shots()
-    print("UI OK")
+    print("UI OK", flush=True)
+    sys.stdout.flush()
     os._exit(0)
