@@ -92,6 +92,19 @@ jobs:
           if ($p.ExitCode -ne 0) { exit 1 }
           (Get-Item dist\OzinmenKures.exe).Length
 
+      - name: Relaunch test (the exe starts its own copy and exits, like an update does)
+        shell: pwsh
+        run: |
+          Remove-Item dist\selftest.txt -ErrorAction SilentlyContinue
+          Start-Process dist\OzinmenKures.exe -ArgumentList "--selftest-spawn" -Wait
+          $ok = $false
+          for ($i = 0; $i -lt 90; $i++) {
+            Start-Sleep -Seconds 2
+            if ((Test-Path dist\selftest.txt) -and ((Get-Content dist\selftest.txt -Raw) -match "OK")) { $ok = $true; break }
+          }
+          if (Test-Path dist\selftest.txt) { Get-Content dist\selftest.txt }
+          if (-not $ok) { Write-Error "the relaunched copy did not start"; exit 1 }
+
       - uses: actions/upload-artifact@v4
         with:
           name: OzinmenKures

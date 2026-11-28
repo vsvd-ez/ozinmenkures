@@ -217,7 +217,9 @@ def already_running(wait: float = 0.0) -> bool:
 
 def restart_app() -> None:
     cmd = [sys.executable, "--restarted"] if FROZEN else [sys.executable, str(Path(__file__).resolve()), "--restarted"]
-    subprocess.Popen(cmd, creationflags=(NO_WINDOW | 0x200) if os.name == "nt" else 0, close_fds=True)
+    import updater
+    subprocess.Popen(cmd, creationflags=(NO_WINDOW | 0x200) if os.name == "nt" else 0, close_fds=True,
+                     env=updater.clean_env())
     os._exit(0)
 
 
@@ -531,6 +533,11 @@ def run_forever(cfg: dict, in_thread: bool = False) -> None:
 def main() -> int:
     if "--selftest" in sys.argv:
         return selftest()
+    if "--selftest-spawn" in sys.argv:  # как при обновлении: запускаем свою копию и сразу выходим
+        import updater
+        subprocess.Popen([sys.executable, "--selftest"], creationflags=(NO_WINDOW | 0x200) if os.name == "nt" else 0,
+                         close_fds=True, env=updater.clean_env())
+        os._exit(0)
     if "--reset" in sys.argv:
         CONFIG.unlink(missing_ok=True)
 

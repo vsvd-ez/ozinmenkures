@@ -62,6 +62,9 @@ def test_script():
     s = updater.swap_script(Path("C:/Users/Иван/50%/new.exe"), Path("C:/Users/Иван/50%/app.exe"))
     assert "50%%" in s and "--restarted" in s and "move /y" in s and "chcp 65001" in s
     assert "--restarted" not in updater.swap_script(Path("n"), Path("t"), relaunch=False)
+    assert "PYINSTALLER_RESET_ENVIRONMENT=1" in s and "set _MEIPASS2=" in s and "tasklist" in s and ".bak" in s
+    env = updater.clean_env({"_MEIPASS2": "x", "_PYI_ARCHIVE_FILE": "y", "PATH": "p"})
+    assert "_MEIPASS2" not in env and "_PYI_ARCHIVE_FILE" not in env and env["PATH"] == "p" and env["PYINSTALLER_RESET_ENVIRONMENT"] == "1"
 
 
 def test_windows_swap():

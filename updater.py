@@ -131,12 +131,28 @@ def prepare(update_dir: Path, rel: Release, do_verify: bool = True) -> Path:
     return new
 
 
+PYI_VARS = ("_MEIPASS2", "_PYI_APPLICATION_HOME_DIR", "_PYI_ARCHIVE_FILE", "_PYI_PARENT_PROCESS_LEVEL", "_PYI_SPLASH_IPC")
+
+
+def clean_env(env=None) -> dict:
+    """Окружение без следов PyInstaller. Иначе перезапущенный exe берёт файлы из временной папки старой копии
+    (она уже удаляется) и падает с «не найден указанный модуль»."""
+    env = dict(os.environ if env is None else env)
+    for k in PYI_VARS:
+        env.pop(k, None)
+    env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    return env
+
+
 def swap_script(new: Path, target: Path, relaunch: bool = True) -> str:
-    """Скрипт: ждёт, пока старая программа закроется, подменяет файл и (при желании) запускает новую."""
+    """Скрипт: ждёт, пока старая программа закроется, подменяет файл, запускает новую и проверяет, что она
+    поднялась; если нет, возвращает прежнюю версию из копии .bak."""
     q = lambda p: str(p).replace("%", "%%")  # noqa: E731
     lines = [
         "@echo off",
         "chcp 65001 >nul",
+        "set PYINSTALLER_RESET_ENVIRONMENT=1",
+        *[f"set {k}=" for k in PYI_VARS],
         f'copy /y "{q(target)}" "{q(target)}.bak" >nul 2>&1',
         "for /l %%i in (1,1,60) do (",
         f'  move /y "{q(new)}" "{q(target)}" >nul 2>&1 && goto done',
@@ -146,7 +162,14 @@ def swap_script(new: Path, target: Path, relaunch: bool = True) -> str:
         ":done",
     ]
     if relaunch:
-        lines.append(f'start "" "{q(target)}" --restarted')
+        lines += [
+            "ping -n 5 127.0.0.1 >nul",  # старая копия успевает убрать свою временную папку
+            f'start "" "{q(target)}" --restarted',
+            "ping -n 31 127.0.0.1 >nul",
+            f'tasklist /fi "imagename eq {target.name}" 2>nul | find /i "{target.name}" >nul && exit /b 0',
+            f'copy /y "{q(target)}.bak" "{q(target)}" >nul 2>&1',  # новая версия не поднялась: откат
+            f'start "" "{q(target)}" --restarted',
+        ]
     return "\r\n".join(lines) + "\r\n"
 
 
@@ -154,5 +177,5 @@ def apply_swap(new: Path, target: Path, relaunch: bool = True) -> None:
     """Запускает скрипт подмены в фоне. После вызова программа должна завершиться."""
     bat = new.parent / "apply_update.bat"
     bat.write_bytes(swap_script(new, target, relaunch).encode("utf-8"))
-    subprocess.Popen(["cmd.exe", "/c", str(bat)], creationflags=NO_WINDOW | 0x200, close_fds=True,
+    subprocess.Popen(["cmd.exe", "/c", str(bat)], creationflags=NO_WINDOW | 0x200, close_fds=True, env=clean_env(),
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
