@@ -290,8 +290,9 @@ def selftest() -> int:
         import telegram  # noqa: F401
         from analyzer import EXERCISES, analyze, detect_landmarks, render
 
-        model = RES_DIR / "models" / "pose_landmarker_full.task"
-        assert model.exists() and model.stat().st_size > 1_000_000, f"нет модели {model}"
+        for name in ("full", "heavy"):
+            model = RES_DIR / "models" / f"pose_landmarker_{name}.task"
+            assert model.exists() and model.stat().st_size > 1_000_000, f"нет модели {model}"
         if FROZEN:
             assert version() > 0, "в exe нет номера версии"
         tmp = APP_DIR / "work"

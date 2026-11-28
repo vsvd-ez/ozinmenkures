@@ -7,7 +7,7 @@ import subprocess
 import warnings
 import tempfile
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, replace, field
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -27,7 +27,7 @@ CONNECTIONS = [
     (23, 25), (25, 27), (24, 26), (26, 28), (27, 29), (29, 31), (27, 31),
     (28, 30), (30, 32), (28, 32),
 ]
-MIN_VIS = 0.5
+MIN_VIS = 0.4
 
 
 class VideoError(Exception):
@@ -107,6 +107,9 @@ def ensure_model(models_dir: Path, variant: str = "full") -> Path:
     path = models_dir / f"pose_landmarker_{variant}.task"
     if path.exists() and path.stat().st_size > 1_000_000:
         return path
+    fallback = models_dir / "pose_landmarker_full.task"
+    if variant == "heavy" and fallback.exists() and fallback.stat().st_size > 1_000_000:
+        return fallback  # точная модель не скачалась: работаем на обычной
     url = MODEL_URL.format(variant=variant)
     tmp = path.with_suffix(".part")
     try:
@@ -145,7 +148,7 @@ def _open(video_path: Path, max_seconds: int):
     return cap, fps
 
 
-def detect_landmarks(video_path: Path, model_path: Path, max_side: int = 720, max_seconds: int = 120,
+def detect_landmarks(video_path: Path, model_path: Path, max_side: int = 960, max_seconds: int = 120,
                      progress: Optional[Callable[[float], None]] = None) -> VideoData:
     import mediapipe as mp
     from mediapipe.tasks import python as mp_python
@@ -160,9 +163,9 @@ def detect_landmarks(video_path: Path, model_path: Path, max_side: int = 720, ma
         base_options=mp_python.BaseOptions(model_asset_buffer=Path(model_path).read_bytes()),
         running_mode=vision.RunningMode.VIDEO,
         num_poses=1,
-        min_pose_detection_confidence=0.5,
-        min_pose_presence_confidence=0.5,
-        min_tracking_confidence=0.5,
+        min_pose_detection_confidence=0.3,
+        min_pose_presence_confidence=0.3,
+        min_tracking_confidence=0.3,
     )
     rows, w, h = [], 0, 0
     idx = 0
@@ -322,6 +325,26 @@ def diagnose(data: VideoData, side: str) -> dict:
     return {"legs_visible": legs_visible, "frontal_ratio": frontal}
 
 
+def _count(angles: np.ndarray, body: Optional[np.ndarray], cfg: ExerciseConfig) -> RepCounter:
+    counter = RepCounter(cfg)
+    for i, ang in enumerate(angles):
+        counter.update(i, ang, None if body is None else body[i])
+    return counter
+
+
+def adaptive_cfg(angles: np.ndarray, cfg: ExerciseConfig) -> Optional[ExerciseConfig]:
+    """Пороги под реальный размах движения в этом видео: камера под углом или спереди «сжимает» углы,
+    и человек может не разгибаться до 158°. Если размах мал (стоит на месте), возвращает None."""
+    v = angles[~np.isnan(angles)]
+    if len(v) < 15:
+        return None
+    lo, hi = np.percentile(v, 5), np.percentile(v, 95)
+    if hi - lo < 35:
+        return None
+    return replace(cfg, down_thr=min(cfg.down_thr, lo + 0.4 * (hi - lo)),
+                   up_thr=min(cfg.up_thr, lo + 0.7 * (hi - lo)))
+
+
 def analyze(data: VideoData, cfg: ExerciseConfig, mask: Optional[np.ndarray] = None,
             side: Optional[str] = None) -> Result:
     side = side or pick_side(data)
@@ -336,9 +359,12 @@ def analyze(data: VideoData, cfg: ExerciseConfig, mask: Optional[np.ndarray] = N
         if body is not None:
             body = np.where(mask, body, np.nan)
 
-    counter = RepCounter(cfg)
-    for i, ang in enumerate(angles):
-        counter.update(i, ang, None if body is None else body[i])
+    counter = _count(angles, body, cfg)
+    adapt = adaptive_cfg(angles, cfg)  # у каждого своя амплитуда и свой ракурс камеры
+    if adapt is not None:
+        alt = _count(angles, body, adapt)
+        if len(alt.reps) > len(counter.reps):
+            counter = alt
 
     valid = ~np.isnan(angles)
     res = Result(cfg, side, counter.reps, detected_ratio=float(valid.mean()))

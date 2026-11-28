@@ -29,7 +29,7 @@ MAX_BYTES = 20 * 1024 * 1024  # лимит Bot API на скачивание ф�
 WORK: Path = Path("work")
 MODELS: Path = Path("models")
 ALLOWED: set[int] = set()
-MODEL_VARIANT = "full"
+MODEL_VARIANT = "heavy"
 STATS: Stats
 SYNCER: Syncer
 LAST_ACTIVITY: float = time.time()  # когда в последний раз что-то приходило (автообновление ждёт тишины)
@@ -444,7 +444,7 @@ def build_app(token: str, work_dir: Path, models_dir: Path, stats: Stats, cfg: d
     global WORK, MODELS, ALLOWED, MODEL_VARIANT, STATS, SYNCER, busy
     WORK, MODELS = work_dir, models_dir
     ALLOWED = {int(x) for x in cfg.get("allowed_user_ids", [])}
-    MODEL_VARIANT = cfg.get("pose_model", "full")
+    MODEL_VARIANT = cfg.get("pose_model", "heavy")
     STATS = stats
     WORK.mkdir(parents=True, exist_ok=True)
     busy = asyncio.Semaphore(1)  # видео обрабатываем по одному, чтобы не перегружать процессор

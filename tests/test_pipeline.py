@@ -66,6 +66,16 @@ def test_squat_counts():
     return data, r
 
 
+def test_adaptive():
+    """Человек не разгибается до 158° (камера сбоку-спереди): фиксированные пороги ничего не засчитали бы."""
+    data = squat_data(make_curve([90, 95, 88, 92], top=146))
+    r = analyze(data, EXERCISES["squat"])
+    print("adaptive squat:", r.total)
+    assert r.total == 4, r.total
+    still = squat_data(make_curve([], top=146)[:60])
+    assert analyze(still, EXERCISES["squat"]).total == 0
+
+
 def test_pushup_counts():
     elbow = make_curve([70, 75, 88, 72, 80], top=165)
     body = np.full(len(elbow), 176.0)
@@ -174,6 +184,7 @@ def test_render(data, r):
 
 if __name__ == "__main__":
     d, r = test_squat_counts()
+    test_adaptive()
     test_pushup_counts()
     md, mr = test_auto_mixed()
     test_noise_and_gaps()
