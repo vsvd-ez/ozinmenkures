@@ -157,6 +157,40 @@ async def status_flow():
     bot.HEALTH.update(online=None, videos=0, failed=0, last_error=None)
 
 
+async def health_flow():
+    """Связь: одиночный сбой не красит значок, три подряд красят, успех возвращает."""
+    setup()
+    bot.HEALTH.update(online=None, fails=0, net_error=None)
+
+    class FakeBot:
+        def __init__(self): self.fail = True
+        async def get_me(self):
+            if self.fail:
+                raise OSError("нет сети")
+
+    fb = FakeBot()
+    real_sleep = asyncio.sleep
+    steps = []
+
+    async def fast_sleep(t):
+        steps.append(bot.HEALTH["online"])
+        if len(steps) >= 6:
+            raise asyncio.CancelledError
+        if len(steps) == 4:
+            fb.fail = False
+        await real_sleep(0)
+    bot.asyncio.sleep = fast_sleep
+    try:
+        await bot.health_loop(fb)
+    except asyncio.CancelledError:
+        pass
+    finally:
+        bot.asyncio.sleep = real_sleep
+    print("health:", steps)
+    assert steps[1] is None and steps[2] is None and steps[3] is False and steps[-1] is True, steps
+    bot.HEALTH.update(online=None, fails=0, net_error=None)
+
+
 async def update_flow():
     """/update: владелец обновляет, чужой получает отказ, «последняя версия» ничего не перезапускает."""
     st = setup()
@@ -194,4 +228,4 @@ async def post_init_scenario():
 
 
 if __name__ == "__main__":
-    test_format(); test_hints(); test_approx(); asyncio.run(scenario()); asyncio.run(video_flow()); asyncio.run(update_flow()); asyncio.run(status_flow()); asyncio.run(post_init_scenario()); print("BOT OK")
+    test_format(); test_hints(); test_approx(); asyncio.run(scenario()); asyncio.run(video_flow()); asyncio.run(health_flow()); asyncio.run(update_flow()); asyncio.run(status_flow()); asyncio.run(post_init_scenario()); print("BOT OK")

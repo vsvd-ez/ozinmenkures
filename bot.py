@@ -39,7 +39,7 @@ BUILD = 0  # номер сборки, задаётся из main
 HOST = socket.gethostname()
 HEARTBEAT_EVERY = 1800  # раз в полчаса отмечаемся в общей статистике (другие компьютеры видят, что мы живы)
 HEALTH = {"started": time.time(), "online": None, "last_ok": 0.0, "last_update": 0.0, "last_error": None,
-          "videos": 0, "failed": 0}
+          "videos": 0, "failed": 0, "net_error": None, "fails": 0}
 busy: asyncio.Semaphore = asyncio.Semaphore(1)
 
 HELP = (
@@ -144,6 +144,7 @@ async def register(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Запоминаем имя пользователя и чат (куда потом слать ежедневные итоги)."""
     global LAST_ACTIVITY
     LAST_ACTIVITY = HEALTH["last_update"] = time.time()
+    HEALTH.update(online=True, last_ok=LAST_ACTIVITY, fails=0)  # раз пришло сообщение, связь точно есть
     if not allowed(update):
         return
     u, c = update.effective_user, update.effective_chat
@@ -272,7 +273,8 @@ def status_text(now: float | None = None) -> str:
     lines = [f"{BOT_NAME}: {head}",
              f"Этот компьютер: {HOST}" + (f", сборка {BUILD}" if BUILD else "") + f", работает {duration(now - h['started'])}"]
     if online is False and h["last_ok"]:
-        lines.append(f"Связь с Telegram пропала, последний ответ {ago(h['last_ok'], now)}.")
+        lines.append(f"Связь с Telegram пропала, последний ответ {ago(h['last_ok'], now)}."
+                     + (f" Причина: {h['net_error']}" if h.get("net_error") else ""))
     busy_now = busy.locked()
     lines.append("Сейчас: " + ("анализирует видео" if busy_now else "свободен"))
     lines.append(f"Видео с запуска: принято {h['videos']}, с ошибкой {h['failed']}"
@@ -308,14 +310,16 @@ async def health_loop(bot) -> None:
     await asyncio.sleep(5)
     while True:
         try:
-            await asyncio.wait_for(bot.get_me(), 25)
+            await asyncio.wait_for(bot.get_me(), 50)
             if HEALTH["online"] is False:
                 log.info("Связь с Telegram восстановилась")
-            HEALTH["online"], HEALTH["last_ok"] = True, time.time()
+            HEALTH.update(online=True, last_ok=time.time(), fails=0, net_error=None)
         except Exception as e:  # noqa: BLE001
-            if HEALTH["online"] is not False:
-                log.warning("Нет связи с Telegram: %s", e)
-            HEALTH["online"] = False
+            HEALTH["fails"] += 1
+            HEALTH["net_error"] = f"{type(e).__name__}: {e}"[:200]
+            log.warning("Проверка связи не прошла (%s подряд): %s", HEALTH["fails"], HEALTH["net_error"])
+            if HEALTH["fails"] >= 3:  # одиночный сбой или долгая обработка видео ещё не обрыв связи
+                HEALTH["online"] = False
         if time.time() - beat >= HEARTBEAT_EVERY and HEALTH["online"]:
             STATS.heartbeat(HOST, BUILD)
             beat = time.time()
@@ -525,7 +529,7 @@ async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
         # тот же токен слушает другой компьютер: это нормально, обновления делятся между ними
         log.warning("Другой экземпляр бота тоже слушает Telegram (конфликт), продолжаю.")
         return
-    HEALTH["last_error"] = f"{time.strftime('%H:%M')} {type(context.error).__name__}: {context.error}"
+    HEALTH["last_error"] = f"{time.strftime('%H:%M')} {type(context.error).__name__}: {context.error}"[:200]
     log.error("Ошибка в боте", exc_info=context.error)
 
 
