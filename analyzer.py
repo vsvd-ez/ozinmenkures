@@ -638,15 +638,22 @@ def _fill_motion(r: Result, data: VideoData, key: str, frame_mask: Optional[np.n
         r.approx = True
 
 
-def _looks_like_pushup(data: VideoData, side: str) -> bool:
-    """Тело видно только сверху: локоть сгибается синхронно с движением плеч = отжимания."""
+def _looks_like_pushup(data: VideoData, side: str, mask: Optional[np.ndarray] = None) -> bool:
+    """Тело видно только сверху: локоть сгибается синхронно с движением плеч = отжимания.
+    mask: проверять только эти кадры (например, участок, где ноги не видны)."""
     j = LEFT if side == "left" else RIGHT
     elbow = smooth(_angle_series(data.landmarks, j["shoulder"], j["elbow"], j["wrist"]))
+    if data.world is not None and (np.nanpercentile(elbow, 95) - np.nanpercentile(elbow, 5) < 35 if np.any(~np.isnan(elbow)) else True):
+        e3 = smooth(_angle_series3(data.world, j["shoulder"], j["elbow"], j["wrist"]))  # съёмка в лицо: угол виден только в 3D
+        if np.any(~np.isnan(e3)):
+            elbow = e3
     sy = next((y for y in (_signal_y(data, g) for g in ((11, 12), (0,))) if y is not None), None)
     if sy is None:
         return False
     sy = smooth(sy)
     ok = ~np.isnan(elbow) & ~np.isnan(sy)
+    if mask is not None:
+        ok &= mask
     if ok.sum() < 15:
         return False
     if np.percentile(elbow[ok], 95) - np.percentile(elbow[ok], 5) < 35:
@@ -665,10 +672,20 @@ def analyze_auto(data: VideoData, forced: Optional[str] = None) -> list:
     orient = smooth(orientation_deg(data, side), max_gap=15, win=9)
     have_orient = float(np.mean(~np.isnan(orient))) >= 0.3
 
+    # Участки, где видна только верхняя часть тела (отжимания в лицо у пола: бёдер и ног в кадре нет).
+    # Раньше такие кадры не попадали ни в приседания, ни в отжимания и пропадали.
+    upper = np.zeros(len(orient), bool)
+    if have_orient and not forced:
+        lm = data.landmarks
+        sh_ok = np.nanmax(np.stack([np.nan_to_num(lm[:, 11, 2]), np.nan_to_num(lm[:, 12, 2])]), axis=0) >= MIN_VIS
+        upper = np.isnan(orient) & sh_ok
+        if upper.sum() < 15 or not _looks_like_pushup(data, side, upper):
+            upper = np.zeros(len(orient), bool)
+
     def mask_for(key: str) -> Optional[np.ndarray]:
         if forced or not have_orient:
             return None
-        return (orient < ORIENT_SPLIT) if key == "pushup" else (orient >= ORIENT_SPLIT)
+        return ((orient < ORIENT_SPLIT) | upper) if key == "pushup" else (orient >= ORIENT_SPLIT)
 
     out = [analyze(data, cfg, mask_for(key), side) for key, cfg in EXERCISES.items() if not forced or key == forced]
     by = {r.exercise.key: r for r in out}

@@ -136,6 +136,21 @@ def test_engines():
     assert n_fast >= 9, n_fast
 
 
+def test_mixed_upper_only():
+    """Как в реальном видео: приседания в полный рост, затем отжимания в лицо у пола — ног и таза в кадре нет."""
+    sq = squat_data(make_curve([85] * 6))
+    pu = frontal_pushup_data(make_curve([70] * 5, top=165))
+    for i in (23, 24, 27, 28):
+        pu.landmarks[:, i] = np.nan
+        pu.world[:, i] = np.nan
+    n1, n2 = len(sq.landmarks), len(pu.landmarks)
+    world = np.concatenate([np.full((n1, 33, 4), np.nan, dtype=np.float32), pu.world])
+    data = VideoData(FPS, W, H, 1, np.concatenate([sq.landmarks, pu.landmarks]), world)
+    by = {r.exercise.key: r.total for r in analyze_auto(data)}
+    print("смешанное видео (приседания + отжимания в лицо без ног):", by)
+    assert by["squat"] == 6 and by["pushup"] == 5, by
+
+
 def test_frontal():
     """Съёмка в лицо: без 3D бот ничего не считал бы, с 3D считает верно и узнаёт упражнение."""
     sq = make_curve([85, 90, 112, 80, 95])
@@ -282,6 +297,7 @@ if __name__ == "__main__":
     test_frontal()
     test_select_person()
     test_engines()
+    test_mixed_upper_only()
     test_adaptive()
     test_pushup_counts()
     md, mr = test_auto_mixed()
